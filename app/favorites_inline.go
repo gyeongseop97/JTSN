@@ -16,7 +16,7 @@ var (
 )
 
 func beginInlineFavoriteEdit() {
-	inlineFavoriteOriginal = append([]int(nil), loadLauncherFavorites()...)
+	inlineFavoriteOriginal = append([]int{}, loadLauncherFavorites()...)
 	launcherFavoriteEditing = true
 }
 func finishInlineFavoriteEdit() { inlineFavoriteOriginal = nil; launcherFavoriteEditing = false }
@@ -132,14 +132,7 @@ func handleInlineFavoriteCardMouse(hwnd syscall.Handle, msg uint32, lParam uintp
 				}
 			}
 			if from >= 0 && to >= 0 {
-				moved := ids[from]
-				ids = append(ids[:from], ids[from+1:]...)
-				if from < to {
-					to--
-				}
-				ids = append(ids, nilInt...)
-				copy(ids[to+1:], ids[to:])
-				ids[to] = moved
+				moveFavoriteTo(ids, from, to)
 				saveLauncherFavorites(ids)
 				procPostMessageW.Call(uintptr(mainHWND), WM_APP_FAV_REBUILD, 0, 0)
 			}
@@ -149,7 +142,19 @@ func handleInlineFavoriteCardMouse(hwnd syscall.Handle, msg uint32, lParam uintp
 	return false
 }
 
-var nilInt = []int{0}
+// A card dropped on another card takes that card's original position in either direction.
+func moveFavoriteTo(ids []int, from, to int) {
+	if from < 0 || to < 0 || from >= len(ids) || to >= len(ids) || from == to {
+		return
+	}
+	moved := ids[from]
+	if from < to {
+		copy(ids[from:to], ids[from+1:to+1])
+	} else {
+		copy(ids[to+1:from+1], ids[to:from])
+	}
+	ids[to] = moved
+}
 
 func drawInlineFavoriteAction(dis *DRAWITEMSTRUCT, kind int) {
 	hovered := hoveredButtons[dis.HwndItem]

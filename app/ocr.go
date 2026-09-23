@@ -31,19 +31,18 @@ const (
 )
 
 var (
-	ocrRawText      string
-	ocrLanguage     string
-	ocrImagePath    string
-	ocrResultMu     sync.Mutex
-	ocrMailboxText  string
-	ocrMailboxLang  string
-	ocrMailboxImage string
-	ocrMailboxError string
-	ocrPreview      syscall.Handle
-	ocrPreviewHWND  syscall.Handle
-	tesseractOnce   sync.Once
-	tesseractDir    string
-	tesseractErr    error
+	ocrRawText        string
+	ocrLanguage       string
+	ocrResultMu       sync.Mutex
+	ocrMailboxText    string
+	ocrMailboxLang    string
+	ocrMailboxPreview syscall.Handle
+	ocrMailboxError   string
+	ocrPreview        syscall.Handle
+	ocrPreviewHWND    syscall.Handle
+	tesseractOnce     sync.Once
+	tesseractDir      string
+	tesseractErr      error
 )
 
 //go:embed assets/tesseract/* assets/tesseract/tessdata/*
@@ -228,23 +227,27 @@ func startImageOCR(path string) {
 }
 
 func startOCRWorker(mode, source string) {
+	numbersOnly := comboText(comboB) == "숫자 위주"
 	startBusy("텍스트 추출 중...")
 	go func() {
-		cache, _ := os.UserCacheDir()
-		if cache == "" {
-			cache = os.TempDir()
+		dir, dirErr := os.MkdirTemp("", "JTSN-OCR-")
+		if dirErr != nil {
+			publishOCRResult("", "", 0, "임시 폴더 생성 실패: "+dirErr.Error())
+			return
 		}
-		dir := filepath.Join(cache, "JTSN", "ocr")
-		_ = os.MkdirAll(dir, 0755)
+		// Only this generated directory is removed. Imported images remain untouched.
+		defer os.RemoveAll(dir)
 		script := filepath.Join(dir, "jtsn_ocr.ps1")
-		_ = os.WriteFile(script, []byte(ocrPowerShell), 0600)
-		stamp := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+		if err := os.WriteFile(script, []byte(ocrPowerShell), 0600); err != nil {
+			publishOCRResult("", "", 0, "OCR 준비 실패: "+err.Error())
+			return
+		}
 		imagePath := source
 		if mode == "screen" {
-			imagePath = filepath.Join(dir, "capture-"+stamp+".bmp")
+			imagePath = filepath.Join(dir, "capture.bmp")
 		}
-		outPath := filepath.Join(dir, "result-"+stamp+".txt")
-		previewPath := filepath.Join(dir, "preview-"+stamp+".bmp")
+		outPath := filepath.Join(dir, "result.txt")
+		previewPath := filepath.Join(dir, "preview.bmp")
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", script, "-Mode", mode, "-ImagePath", imagePath, "-OutputPath", outPath, "-PreviewPath", previewPath)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 		output, err := cmd.CombinedOutput()
@@ -264,7 +267,7 @@ func startOCRWorker(mode, source string) {
 				errText = "내장 OCR 엔진 준비 실패: " + runtimeErr.Error()
 			} else {
 				recognitionPath := outPath + ".ocr.bmp"
-				tess := exec.Command(filepath.Join(runtimeDir, "tesseract.exe"), recognitionPath, "stdout", "-l", "kor+eng", "--psm", "6", "--tessdata-dir", filepath.Join(runtimeDir, "tessdata"), "-c", "preserve_interword_spaces=1")
+				tess := exec.Command(filepath.Join(runtimeDir, "tesseract.exe"), ocrTesseractArgs(runtimeDir, recognitionPath, numbersOnly)...)
 				tess.Dir = runtimeDir
 				tess.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 				var stderr bytes.Buffer
@@ -281,20 +284,43 @@ func startOCRWorker(mode, source string) {
 				}
 			}
 		}
-		_ = os.Remove(outPath)
-		ocrResultMu.Lock()
-		ocrMailboxText, ocrMailboxLang, ocrMailboxImage, ocrMailboxError = text, lang, imagePath, errText
+		var preview syscall.Handle
 		if errText == "" {
-			ocrMailboxImage = previewPath
+			h, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(p16(previewPath))), IMAGE_BITMAP, 400, 200, LR_LOADFROMFILE|LR_CREATEDIBSECTION)
+			preview = syscall.Handle(h)
 		}
-		ocrResultMu.Unlock()
-		procPostMessageW.Call(uintptr(mainHWND), WM_APP_OCR_DONE, 0, 0)
+		if numbersOnly {
+			lang = "숫자 위주 (Tesseract)"
+		}
+		publishOCRResult(text, lang, preview, errText)
 	}()
+}
+
+func ocrTesseractArgs(runtimeDir, input string, numbersOnly bool) []string {
+	language := "kor+eng"
+	if numbersOnly {
+		language = "eng"
+	}
+	args := []string{input, "stdout", "-l", language, "--psm", "6", "--tessdata-dir", filepath.Join(runtimeDir, "tessdata"), "-c", "preserve_interword_spaces=1"}
+	if numbersOnly {
+		args = append(args, "-c", "tessedit_char_whitelist=0123456789.,+-/%():")
+	}
+	return args
+}
+
+func publishOCRResult(text, lang string, preview syscall.Handle, errText string) {
+	ocrResultMu.Lock()
+	ocrMailboxText, ocrMailboxLang, ocrMailboxPreview, ocrMailboxError = text, lang, preview, errText
+	ocrResultMu.Unlock()
+	if ok, _, _ := procPostMessageW.Call(uintptr(mainHWND), WM_APP_OCR_DONE, 0, 0); ok == 0 && preview != 0 {
+		procDeleteObject.Call(uintptr(preview))
+	}
 }
 
 func handleOCRDone() {
 	ocrResultMu.Lock()
-	text, lang, imagePath, errText := ocrMailboxText, ocrMailboxLang, ocrMailboxImage, ocrMailboxError
+	text, lang, preview, errText := ocrMailboxText, ocrMailboxLang, ocrMailboxPreview, ocrMailboxError
+	ocrMailboxPreview = 0
 	ocrResultMu.Unlock()
 	finishBusy()
 	procShowWindow.Call(uintptr(mainHWND), SW_SHOW)
@@ -307,17 +333,15 @@ func handleOCRDone() {
 		errorBox("OCR 처리 중 오류가 발생했습니다.\n\n" + errText)
 		return
 	}
-	ocrRawText, ocrLanguage, ocrImagePath = text, lang, imagePath
+	ocrRawText, ocrLanguage = text, lang
 	setText(editMain, text)
 	setText(editD, "원본 캡처/이미지 미리보기")
+	// Replace the control image before releasing the old GDI bitmap.
+	procSendMessageW.Call(uintptr(ocrPreviewHWND), STM_SETIMAGE, IMAGE_BITMAP, uintptr(preview))
 	if ocrPreview != 0 {
 		procDeleteObject.Call(uintptr(ocrPreview))
-		ocrPreview = 0
 	}
-	if h, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(p16(imagePath))), IMAGE_BITMAP, 400, 200, LR_LOADFROMFILE|LR_CREATEDIBSECTION); h != 0 {
-		ocrPreview = syscall.Handle(h)
-		procSendMessageW.Call(uintptr(ocrPreviewHWND), STM_SETIMAGE, IMAGE_BITMAP, h)
-	}
+	ocrPreview = preview
 	if strings.TrimSpace(text) == "" {
 		setStatus("텍스트를 인식하지 못했습니다. 더 넓거나 선명한 영역으로 다시 시도해 주세요.")
 	} else {
@@ -369,8 +393,7 @@ $scale=[Math]::Min(400.0/$source.Width,200.0/$source.Height)
 $dw=[int]($source.Width*$scale);$dh=[int]($source.Height*$scale)
 $pg.DrawImage($source,[int]((400-$dw)/2),[int]((200-$dh)/2),$dw,$dh)
 $pg.Dispose();$preview.Save($PreviewPath,[Drawing.Imaging.ImageFormat]::Bmp);$preview.Dispose()
-# Small screen text is enlarged before recognition. Windows OCR accuracy drops
-# sharply when glyph height is below roughly 20 pixels.
+# Enlarge small screen text before local Tesseract recognition.
 $ocrScale=[Math]::Min(4.0,[Math]::Max(1.0,1800.0/$source.Width))
 $ow=[int]($source.Width*$ocrScale);$oh=[int]($source.Height*$ocrScale)
 if($ow -gt 7600){$ratio=7600.0/$ow;$ow=7600;$oh=[int]($oh*$ratio)}

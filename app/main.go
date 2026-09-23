@@ -15,8 +15,6 @@ import (
 	"image/color"
 	"image/draw"
 	_ "image/gif"
-	"image/jpeg"
-	"image/png"
 	"io"
 	"net/http"
 	"os"
@@ -717,7 +715,8 @@ var mailMu sync.Mutex
 var statusMailbox string
 var progressMailbox int
 var printerMailbox []string
-var duplicateMailbox []duplicateGroup
+var duplicateMailbox duplicateScanResult
+var duplicateScanNote string
 var duplicateDeleteMailbox []string
 var duplicateDeleteErr string
 var colorMailbox string
@@ -975,7 +974,7 @@ func toolIDFromMode(m string) int {
 		return ID_NAV_FOLDERS
 	case "duplicate":
 		return ID_NAV_DUP
-	case "image":
+	case "image", "convert":
 		return ID_NAV_IMAGE
 	case "color":
 		return ID_NAV_COLOR
@@ -1003,7 +1002,7 @@ func modeFromToolID(id int) string {
 	case ID_NAV_DUP:
 		return "duplicate"
 	case ID_NAV_IMAGE:
-		return "image"
+		return "convert"
 	case ID_NAV_COLOR:
 		return "color"
 	case ID_NAV_TEXT:
@@ -1030,7 +1029,7 @@ func toolName(id int) string {
 	case ID_NAV_DUP:
 		return "중복파일 찾기"
 	case ID_NAV_IMAGE:
-		return "이미지 변환"
+		return "파일 형식 변환"
 	case ID_NAV_COLOR:
 		return "화면 스포이드"
 	case ID_NAV_TEXT:
@@ -1107,7 +1106,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		// them and rebuilding the launcher prevents clipped labels and stale
 		// coordinates when the window crosses monitors with different DPI.
 		if lParam != 0 {
-			r := (*RECT)(unsafe.Pointer(lParam))
+			r := (*RECT)(winPtr(lParam))
 			procSetWindowPos.Call(uintptr(hwnd), 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), SWP_NOZORDER)
 		}
 		if launchMode == "" && launcherBuilt {
@@ -1134,7 +1133,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		paintWindow(hwnd)
 		return 0
 	case WM_DRAWITEM:
-		dis := (*DRAWITEMSTRUCT)(unsafe.Pointer(lParam))
+		dis := (*DRAWITEMSTRUCT)(winPtr(lParam))
 		if dis != nil && dis.HwndItem != 0 {
 			if kind, ok := buttonKinds[dis.HwndItem]; ok {
 				drawOwnerButton(dis, kind)
@@ -1225,11 +1224,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			var client RECT
 			procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
 			if x >= client.Right-48 {
-				if launchMode == "" {
-					hideLauncherToTray()
-				} else {
-					procDestroyWindow.Call(uintptr(hwnd))
-				}
+				procSendMessageW.Call(uintptr(hwnd), WM_CLOSE, 0, 0)
 				return 0
 			}
 			if x >= client.Right-96 {
@@ -1283,7 +1278,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			return clipNotifyResult
 		}
 		if currentTool == ID_NAV_DUP && lParam != 0 {
-			nm := (*NMLISTVIEW)(unsafe.Pointer(lParam))
+			nm := (*NMLISTVIEW)(winPtr(lParam))
 			if nm.Hdr.HwndFrom == duplicateList && nm.Hdr.Code == LVN_COLUMNCLICK {
 				sortDuplicateRows(int(nm.ISubItem))
 				return 0
@@ -1396,10 +1391,15 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_APP_DUPDONE:
 		mailMu.Lock()
-		duplicateGroups = append([]duplicateGroup(nil), duplicateMailbox...)
+		result := duplicateMailbox
+		duplicateGroups = append([]duplicateGroup(nil), result.Groups...)
 		mailMu.Unlock()
+		duplicateScanNote = fmt.Sprintf(" · 건너뜀 %d개", result.Skipped)
 		showDuplicateResults()
 		finishBusy()
+		if result.Skipped > 0 {
+			info(fmt.Sprintf("읽을 수 없거나 일반 파일이 아닌 항목 %d개를 건너뛰었습니다.\n\n%s", result.Skipped, strings.Join(result.Errors, "\n")))
+		}
 		return 0
 	case WM_APP_FAV_REBUILD:
 		if launchMode == "" {
@@ -1409,6 +1409,9 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_APP_BUNDLE_DONE:
 		bundleFinishUI()
 		return 0
+	case wmConversionDone:
+		finishFileConversion()
+		return 0
 	case WM_APP_OCR_DONE:
 		handleOCRDone()
 		return 0
@@ -1417,14 +1420,13 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		deleted := append([]string(nil), duplicateDeleteMailbox...)
 		errText := duplicateDeleteErr
 		mailMu.Unlock()
-		if errText != "" {
-			errorBox("휴지통 이동 중 오류가 발생했습니다.\n\n" + errText)
-		} else {
-			applyDuplicateDeletion(deleted)
-			showDuplicateResults()
-			setStatus(fmt.Sprintf("%d개 파일을 휴지통으로 이동했습니다. 남은 중복 그룹 %d개", len(deleted), len(duplicateGroups)))
-		}
+		applyDuplicateDeletion(deleted)
+		showDuplicateResults()
+		setStatus(fmt.Sprintf("처리한 파일 %d개 · 남은 중복 그룹 %d개", len(deleted), len(duplicateGroups)))
 		finishBusy()
+		if errText != "" {
+			errorBox(fmt.Sprintf("%d개 파일 처리 후 중단했습니다.\n\n%s", len(deleted), errText))
+		}
 		return 0
 	case WM_APP_COLOR:
 		mailMu.Lock()
@@ -2030,9 +2032,9 @@ func launcherToolsForCategory() []int {
 	}
 	switch launcherCategory {
 	case ID_SIDE_PDF:
-		return []int{ID_NAV_PDF}
+		return []int{ID_NAV_PDF, ID_NAV_IMAGE}
 	case ID_SIDE_FILES:
-		return []int{ID_NAV_PRINT, ID_NAV_RENAME, ID_NAV_FOLDERS, ID_NAV_DUP, ID_NAV_BUNDLE}
+		return []int{ID_NAV_PRINT, ID_NAV_IMAGE, ID_NAV_RENAME, ID_NAV_FOLDERS, ID_NAV_DUP, ID_NAV_BUNDLE}
 	case ID_SIDE_IMAGES:
 		return []int{ID_NAV_IMAGE, ID_NAV_COLOR}
 	case ID_SIDE_TEXT:
@@ -2052,7 +2054,7 @@ func filterLauncherTools(query string) []int {
 	aliases := map[int]string{
 		ID_NAV_PRINT: "인쇄 프린트 출력 print", ID_NAV_PDF: "pdf 합치기 분할 변환",
 		ID_NAV_RENAME: "이름 변경 rename", ID_NAV_FOLDERS: "폴더 생성 directory",
-		ID_NAV_DUP: "중복 파일 duplicate", ID_NAV_IMAGE: "이미지 사진 변환 resize",
+		ID_NAV_DUP: "중복 파일 duplicate", ID_NAV_IMAGE: "파일 확장자 형식 변환 문서 워드 파워포인트 엑셀 word ppt powerpoint excel doc docx pptx xlsx pdf 이미지 사진 resize convert",
 		ID_NAV_COLOR: "색상 컬러 스포이드 hex rgb", ID_NAV_TEXT: "텍스트 글자 정리 text",
 		ID_NAV_CLIP: "클립보드 복사 붙여넣기 clipboard", ID_NAV_BUNDLE: "묶기 새 폴더 이동",
 		ID_NAV_OCR: "ocr 화면 글자 추출 인식",
@@ -2118,15 +2120,29 @@ func resizeLauncher(hwnd syscall.Handle) {
 	procSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER)
 }
 
-const appVersion = "5.80"
+const appVersion = "5.81"
 
-const latestPatchNotes = `v5.80
+const latestPatchNotes = `v5.81
 
-• 파일 1개만 우클릭해 ‘새 폴더에 넣기’ 할 때 발생하던 오류 수정
-• 탐색기 우클릭 호출 수집 로직을 단일/다중 선택 모두 안정적으로 처리하도록 개선
-• 이전 우클릭 호출이 다음 실행에 섞이지 않도록 큐 수집 범위를 현재 실행 묶음으로 제한`
+• 파일 형식 변환 통합: Word·PPT·Excel → PDF, 이미지 → PDF·PNG·JPG
+• 원본을 보존하고 동명 결과는 새 이름으로 저장, 파일별 결과 안내
+• 파일명 변경과 새 폴더 묶기의 덮어쓰기·파일 손실 방지
+• 중복 파일의 전체 내용 비교 및 삭제 직전 재검증, 남길 파일 보호
+• 업데이트 종료 대상 확인 및 안전한 설치·제거 처리
+• PDF 미리보기 동시 처리, 클립보드 이미지·기록 저장 충돌 수정
+• OCR 임시 파일 정리와 숫자 모드 적용, 보조 모니터 퀵런처 개선`
 
 const allPatchNotes = `잡툴사니 · JTSN 패치노트
+
+v5.81
+
+• 파일 형식 변환 통합: Word·PPT·Excel → PDF, 이미지 → PDF·PNG·JPG
+• 원본을 보존하고 동명 결과는 새 이름으로 저장, 파일별 결과 안내
+• 파일명 변경과 새 폴더 묶기의 덮어쓰기·파일 손실 방지
+• 중복 파일의 전체 내용 비교 및 삭제 직전 재검증, 남길 파일 보호
+• 업데이트 종료 대상 확인 및 안전한 설치·제거 처리
+• PDF 미리보기 동시 처리, 클립보드 이미지·기록 저장 충돌 수정
+• OCR 임시 파일 정리와 숫자 모드 적용, 보조 모니터 퀵런처 개선
 
 v5.80
 • 파일 1개 우클릭 새 폴더 이동 오류 수정
@@ -2514,7 +2530,7 @@ func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) 
 		procSetBkColor.Call(uintptr(hdc), rgb(255, 255, 255))
 		return uintptr(brushPanel)
 	case WM_DRAWITEM:
-		dis := (*DRAWITEMSTRUCT)(unsafe.Pointer(lParam))
+		dis := (*DRAWITEMSTRUCT)(winPtr(lParam))
 		if dis != nil {
 			if kind, ok := buttonKinds[dis.HwndItem]; ok {
 				drawOwnerButton(dis, kind)
@@ -2626,7 +2642,7 @@ func settingsWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) ui
 		procSetBkColor.Call(uintptr(hdc), rgb(255, 255, 255))
 		return uintptr(brushPanel)
 	case WM_DRAWITEM:
-		dis := (*DRAWITEMSTRUCT)(unsafe.Pointer(lParam))
+		dis := (*DRAWITEMSTRUCT)(winPtr(lParam))
 		if dis != nil {
 			if kind, ok := buttonKinds[dis.HwndItem]; ok {
 				drawOwnerButton(dis, kind)
@@ -3051,6 +3067,7 @@ func renderTool(id int) {
 	currentFolder = ""
 	currentOutput = ""
 	duplicateGroups = nil
+	duplicateScanNote = ""
 	duplicateRows = nil
 	duplicateList = 0
 	currentHex = ""
@@ -3326,28 +3343,8 @@ func renderDuplicate() {
 	makeStatus("폴더를 선택한 뒤 중복 검사를 실행하세요.")
 }
 
-func renderImage() {
-	toolHeader("이미지 변환", "PNG · JPG · GIF 이미지를 원하는 형식과 크기로 한 번에 변환합니다. 작업은 백그라운드에서 실행됩니다.")
-	panelLabel("변환할 이미지", 44, 132, 180, 28, false)
-	panelSmall("이미지를 아래 영역으로 끌어다 놓으세요.", 44, 162, 520, 22, true)
-	editMain = panelEdit("", 44, 194, 580, 360, true, true, ID_EDIT_MAIN)
-	panelButton("+ 이미지 추가", 44, 574, 125, 38, ID_BTN_ADD, BTN_PRIMARY)
-	panelButton("출력 폴더", 179, 574, 112, 38, ID_BTN_FOLDER, BTN_SECONDARY)
-	panelButton("목록 비우기", 301, 574, 112, 38, ID_BTN_CLEAR, BTN_SECONDARY)
+func renderImage() { renderFileConversion() }
 
-	panelLabel("변환 설정", 660, 132, 160, 30, false)
-	panelSmall("출력 형식", 660, 190, 100, 22, true)
-	comboMain = panelCombo(660, 214, 316, 130, ID_COMBO_MAIN)
-	comboAdd(comboMain, "PNG")
-	comboAdd(comboMain, "JPG")
-	comboSelect(comboMain, 0)
-	panelSmall("이미지 크기", 660, 270, 110, 22, true)
-	editA = panelEdit("100", 660, 294, 138, 34, false, false, ID_EDIT_A)
-	panelSmall("%", 808, 301, 30, 22, true)
-	panelSmall("출력 폴더를 지정하지 않으면 첫 번째 이미지와 같은 폴더에 저장합니다.", 660, 360, 300, 70, true)
-	runButton = panelButton("변환 실행", 660, 574, 316, 42, ID_BTN_RUN, BTN_PRIMARY)
-	makeStatus("이미지를 추가하거나 끌어다 놓으세요.")
-}
 func renderColor() {
 	// Compact Color-Cop-like layout: final swatch at the top, live magnifier below.
 	loadColorHistory()
@@ -3573,7 +3570,14 @@ func handleRename(id int) {
 		currentFiles = changed
 		refreshFileList()
 		if len(errs) > 0 {
-			setStatus(fmt.Sprintf("변경 완료 · %d건 오류", len(errs)))
+			setStatus(fmt.Sprintf("이름 변경 중단 · %d건 오류", len(errs)))
+			var details []string
+			for i, err := range errs {
+				if i < 10 {
+					details = append(details, err.Error())
+				}
+			}
+			errorBox(strings.Join(details, "\n"))
 		} else {
 			setStatus(fmt.Sprintf("%d개 파일·폴더 이름을 변경했습니다.", len(changed)))
 		}
@@ -3621,7 +3625,7 @@ func handleDuplicate(id int) {
 		duplicateRows = nil
 		startBusy("파일 목록을 확인하고 있습니다...")
 		go func() {
-			gs := scanDuplicates(folder, func(s string, p int) { postStatus(s); postProgress(p) })
+			gs := scanDuplicateFiles(folder, func(s string, p int) { postStatus(s); postProgress(p) })
 			mailMu.Lock()
 			duplicateMailbox = gs
 			mailMu.Unlock()
@@ -3672,76 +3676,27 @@ func handleDuplicate(id int) {
 			info("휴지통으로 이동할 파일을 체크해 주세요.")
 			return
 		}
-		if ask(fmt.Sprintf("선택한 %d개 파일(%s)을 Windows 휴지통으로 이동할까요?\n\n원본 폴더에서 즉시 사라지지만 휴지통에서 복원할 수 있습니다.", len(files), humanBytes(bytes))) != IDYES {
+		if ask(fmt.Sprintf("선택한 %d개 파일(%s)을 Windows 휴지통으로 이동할까요?\n\n삭제 직전 내용을 다시 확인합니다. 네트워크·이동식 드라이브는 처리하지 않습니다. Windows에서 영구 삭제 경고가 나오면 취소하세요.", len(files), humanBytes(bytes))) != IDYES {
 			return
 		}
 		startBusy("선택한 파일을 휴지통으로 이동하고 있습니다...")
+		groups := append([]duplicateGroup(nil), duplicateGroups...)
 		go func(targets []string) {
-			n, err := recycleFiles(targets)
+			deleted, err := recycleDuplicateFiles(targets, groups)
 			mailMu.Lock()
+			duplicateDeleteMailbox = append([]string(nil), deleted...)
+			duplicateDeleteErr = ""
 			if err != nil {
 				duplicateDeleteErr = err.Error()
-				duplicateDeleteMailbox = nil
-			} else {
-				duplicateDeleteErr = ""
-				duplicateDeleteMailbox = append([]string(nil), targets[:min(n, len(targets))]...)
 			}
 			mailMu.Unlock()
-			procPostMessageW.Call(uintptr(mainHWND), WM_APP_DUPDELETED, uintptr(n), 0)
+			procPostMessageW.Call(uintptr(mainHWND), WM_APP_DUPDELETED, uintptr(len(deleted)), 0)
 		}(append([]string(nil), files...))
 	}
 }
 
-func handleImage(id int) {
-	switch id {
-	case ID_BTN_ADD:
-		currentFiles = appendUnique(currentFiles, openFiles("이미지 선택", "이미지\x00*.png;*.jpg;*.jpeg;*.gif\x00모든 파일\x00*.*\x00\x00")...)
-		refreshFileList()
-	case ID_BTN_CLEAR:
-		currentFiles = nil
-		refreshFileList()
-	case ID_BTN_FOLDER:
-		currentFolder = pickFolder()
-		if currentFolder != "" {
-			setStatus("출력 폴더: " + currentFolder)
-		}
-	case ID_BTN_RUN:
-		if busy {
-			return
-		}
-		if len(currentFiles) == 0 {
-			info("이미지를 먼저 추가해 주세요.")
-			return
-		}
-		pct, _ := strconv.Atoi(strings.TrimSpace(getText(editA)))
-		if pct < 1 {
-			pct = 100
-		}
-		if pct > 800 {
-			pct = 800
-		}
-		format := strings.ToLower(comboText(comboMain))
-		files := append([]string(nil), currentFiles...)
-		out := currentFolder
-		if out == "" {
-			out = filepath.Dir(files[0])
-		}
-		startBusy("이미지 변환을 시작합니다...")
-		go func() {
-			n, errs := convertImages(files, out, format, pct, func(done, total int) {
-				postProgress(done * 100 / max(1, total))
-				postStatus(fmt.Sprintf("이미지 변환 중 · %d/%d", done, total))
-			})
-			if len(errs) > 0 {
-				postStatus(fmt.Sprintf("완료 · %d개 성공 / %d개 오류", n, len(errs)))
-			} else {
-				postStatus(fmt.Sprintf("완료 · %d개 이미지 변환", n))
-			}
-			postProgress(100)
-			postDone()
-		}()
-	}
-}
+func handleImage(id int) { handleFileConversion(id) }
+
 func handleColor(id int) {
 	if id >= ID_COLOR_HISTORY_BASE && id < ID_COLOR_HISTORY_BASE+COLOR_HISTORY_MAX {
 		idx := id - ID_COLOR_HISTORY_BASE
@@ -3834,14 +3789,7 @@ func handleDrop(hDrop syscall.Handle) {
 			}
 		}
 	case ID_NAV_IMAGE:
-		var add []string
-		for _, p := range paths {
-			if isExt(p, ".png", ".jpg", ".jpeg", ".gif") {
-				add = append(add, p)
-			}
-		}
-		currentFiles = appendUnique(currentFiles, add...)
-		refreshFileList()
+		addConversionFiles(paths)
 	case ID_NAV_COLOR:
 		for _, p := range paths {
 			if isExt(p, ".png", ".jpg", ".jpeg", ".gif") {
@@ -4030,7 +3978,7 @@ func showDuplicateResults() {
 	listViewClear(duplicateList)
 	duplicateRows = nil
 	if len(duplicateGroups) == 0 {
-		setStatus("검사 완료 · 중복파일이 없습니다.")
+		setStatus("검사 완료 · 중복파일이 없습니다." + duplicateScanNote)
 		setProgress(100)
 		return
 	}
@@ -4052,7 +4000,7 @@ func showDuplicateResults() {
 		dupCount += len(g.Files) - 1
 		waste += int64(len(g.Files)-1) * g.Size
 	}
-	setStatus(fmt.Sprintf("완료 · %d개 중복 그룹 / 정리 가능 %d개 / 최대 %s 절약 · 삭제할 파일만 체크하세요.", len(duplicateGroups), dupCount, humanBytes(waste)))
+	setStatus(fmt.Sprintf("완료 · %d개 중복 그룹 / 정리 가능 %d개 / 최대 %s 절약 · 삭제할 파일만 체크하세요.", len(duplicateGroups), dupCount, humanBytes(waste)) + duplicateScanNote)
 	setProgress(100)
 }
 
@@ -4661,7 +4609,7 @@ func launcherToolVisual(id int) (string, byte, byte, byte) {
 	case ID_NAV_DUP:
 		return "DUP", 94, 107, 126
 	case ID_NAV_IMAGE:
-		return "IMG", 20, 160, 110
+		return "FMT", 20, 160, 110
 	case ID_NAV_COLOR:
 		return "HEX", 126, 87, 194
 	case ID_NAV_TEXT:
@@ -5370,9 +5318,7 @@ func downloadAndExtractZip(url, root string, progress func(int64, int64)) error 
 	return nil
 }
 func buildPrintSettings(o printOptions, includeCopies bool) string {
-	// Keep the command line intentionally minimal. 3.6.1 accepts all of the
-	// options below, but printer drivers are more reliable when we don't force
-	// values that are already the UI defaults.
+	// Preserve every explicit UI choice even when the driver's defaults differ.
 	var t []string
 	if strings.TrimSpace(o.Pages) != "" {
 		t = append(t, strings.TrimSpace(o.Pages))
@@ -5380,16 +5326,19 @@ func buildPrintSettings(o printOptions, includeCopies bool) string {
 	if includeCopies && o.Copies > 1 {
 		t = append(t, fmt.Sprintf("%dx", o.Copies))
 	}
-	// UI index 0 means simplex. Do not force it unless the user selected duplex.
+	// The UI makes explicit choices; do not inherit conflicting driver defaults.
 	switch o.Duplex {
 	case 1:
 		t = append(t, "duplexlong")
 	case 2:
 		t = append(t, "duplexshort")
+	default:
+		t = append(t, "simplex")
 	}
-	// UI index 0 means color. Leave the driver default alone; only force B/W.
 	if o.Color == 1 {
 		t = append(t, "monochrome")
+	} else {
+		t = append(t, "color")
 	}
 	// Fit is useful but is the only default option we still ask Sumatra to apply.
 	// If a driver rejects it, sumatraPrint() retries once without print-settings.
@@ -5415,12 +5364,10 @@ func buildPrintSettings(o printOptions, includeCopies bool) string {
 }
 
 func canFallbackWordDirect(o printOptions, useDefaultPrinter bool) bool {
-	// Safe fallback for the common office case: default printer, 1 copy,
-	// all pages, simplex/color/default paper. Word itself can print this more
-	// reliably than routing through a PDF engine. Scale is irrelevant for Word.
-	return useDefaultPrinter && o.Copies <= 1 && strings.TrimSpace(o.Pages) == "" && o.Duplex == 0 && o.Color == 0 && o.Paper == 0
+	// Word's direct PrintOut inherits driver settings, so it cannot guarantee
+	// the explicit simplex/color choices made in this UI. Keep the error visible.
+	return false
 }
-
 func wordDirectPrint(input string, useDefaultPrinter bool, printer string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -5738,106 +5685,6 @@ func runCmd(name string, args ...string) error {
 	return nil
 }
 
-func batchRenameByMode(items []string, mode, value, replacement string) ([]string, []error) {
-	type renamePlan struct {
-		src, dst, temp string
-		valid          bool
-	}
-	plans := make([]renamePlan, len(items))
-	out := append([]string(nil), items...)
-	var errs []error
-	sources := map[string]bool{}
-	for _, item := range items {
-		sources[strings.ToLower(filepath.Clean(item))] = true
-	}
-	targets := map[string]bool{}
-	for i, item := range items {
-		st, err := os.Stat(item)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("확인 실패: %s", item))
-			continue
-		}
-		name := filepath.Base(item)
-		ext := ""
-		base := name
-		if !st.IsDir() {
-			ext = filepath.Ext(name)
-			base = strings.TrimSuffix(name, ext)
-		}
-		newBase := base
-		switch mode {
-		case "새 이름 + 자동 번호":
-			newBase = value + strconv.Itoa(i+1)
-		case "기존 이름 앞에 붙이기":
-			newBase = value + base
-		case "기존 이름 뒤에 붙이기":
-			newBase = base + value
-		case "원하는 문구 바꾸기":
-			if !strings.Contains(base, value) {
-				errs = append(errs, fmt.Errorf("바꿀 문구 없음: %s", name))
-				continue
-			}
-			newBase = strings.ReplaceAll(base, value, replacement)
-			if strings.TrimSpace(newBase) == "" {
-				errs = append(errs, fmt.Errorf("변경 후 이름이 비어 있음: %s", name))
-				continue
-			}
-		default:
-			errs = append(errs, fmt.Errorf("알 수 없는 변경 방식: %s", mode))
-			continue
-		}
-		dst := filepath.Join(filepath.Dir(item), newBase+ext)
-		key := strings.ToLower(filepath.Clean(dst))
-		if targets[key] {
-			errs = append(errs, fmt.Errorf("변경 이름 중복: %s", dst))
-			continue
-		}
-		targets[key] = true
-		if !strings.EqualFold(item, dst) {
-			if _, statErr := os.Stat(dst); statErr == nil && !sources[key] {
-				errs = append(errs, fmt.Errorf("이미 존재: %s", dst))
-				continue
-			}
-		}
-		temp := filepath.Join(filepath.Dir(item), fmt.Sprintf(".jtsn-rename-%d-%d.tmp", os.Getpid(), i))
-		for n := 1; ; n++ {
-			if _, statErr := os.Stat(temp); os.IsNotExist(statErr) {
-				break
-			}
-			temp = filepath.Join(filepath.Dir(item), fmt.Sprintf(".jtsn-rename-%d-%d-%d.tmp", os.Getpid(), i, n))
-		}
-		plans[i] = renamePlan{src: item, dst: dst, temp: temp, valid: true}
-	}
-
-	// Temporary names prevent numbering changes from colliding with another
-	// selected item's current name.
-	for i := range plans {
-		p := &plans[i]
-		if !p.valid || strings.EqualFold(p.src, p.dst) && p.src == p.dst {
-			continue
-		}
-		if err := os.Rename(p.src, p.temp); err != nil {
-			p.valid = false
-			errs = append(errs, fmt.Errorf("임시 변경 실패 (%s): %w", filepath.Base(p.src), err))
-		}
-	}
-	for i, p := range plans {
-		if !p.valid {
-			continue
-		}
-		if strings.EqualFold(p.src, p.dst) && p.src == p.dst {
-			out[i] = p.src
-			continue
-		}
-		if err := os.Rename(p.temp, p.dst); err != nil {
-			_ = os.Rename(p.temp, p.src)
-			errs = append(errs, fmt.Errorf("이름 변경 실패 (%s): %w", filepath.Base(p.src), err))
-			continue
-		}
-		out[i] = p.dst
-	}
-	return out, errs
-}
 func createFolders(root string, names []string) (int, []error) {
 	n := 0
 	var errs []error
@@ -5856,57 +5703,6 @@ func createFolders(root string, names []string) (int, []error) {
 	return n, errs
 }
 
-func scanDuplicates(root string, progress func(string, int)) []duplicateGroup {
-	sizes := map[int64][]string{}
-	filesSeen := 0
-	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err == nil {
-			sizes[info.Size()] = append(sizes[info.Size()], path)
-			filesSeen++
-			if filesSeen%250 == 0 {
-				progress(fmt.Sprintf("파일 목록 확인 중 · %d개", filesSeen), 5)
-			}
-		}
-		return nil
-	})
-	var candidates []string
-	for _, fs := range sizes {
-		if len(fs) > 1 {
-			candidates = append(candidates, fs...)
-		}
-	}
-	hashMap := map[string][]string{}
-	sizeByHash := map[string]int64{}
-	for i, f := range candidates {
-		info, err := os.Stat(f)
-		if err != nil {
-			continue
-		}
-		h, err := fileHash(f)
-		if err != nil {
-			continue
-		}
-		key := fmt.Sprintf("%d:%s", info.Size(), h)
-		hashMap[key] = append(hashMap[key], f)
-		sizeByHash[key] = info.Size()
-		if i%5 == 0 {
-			progress(fmt.Sprintf("내용 비교 중 · %d/%d", i+1, len(candidates)), 10+(i+1)*85/max(1, len(candidates)))
-		}
-	}
-	var groups []duplicateGroup
-	for key, fs := range hashMap {
-		if len(fs) > 1 {
-			sort.Strings(fs)
-			groups = append(groups, duplicateGroup{Hash: strings.SplitN(key, ":", 2)[1], Size: sizeByHash[key], Files: fs})
-		}
-	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].Size > groups[j].Size })
-	return groups
-}
 func fileHash(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -5968,94 +5764,7 @@ func exportDuplicateCSV(path string, gs []duplicateGroup) error {
 	}
 	return w.Error()
 }
-func recycleFiles(files []string) (int, error) {
-	if len(files) == 0 {
-		return 0, nil
-	}
-	// SHFileOperation receives a double-NUL-terminated path list directly, so
-	// hundreds of selected files never hit PowerShell/cmd command-line limits.
-	// Small batches also keep the shell responsive on large duplicate scans.
-	moved := 0
-	for start := 0; start < len(files); start += 100 {
-		end := min(start+100, len(files))
-		multi := make([]uint16, 0, 4096)
-		batchCount := 0
-		for _, f := range files[start:end] {
-			if _, err := os.Stat(f); err != nil {
-				continue
-			}
-			u := utf16.Encode([]rune(f))
-			multi = append(multi, u...)
-			multi = append(multi, 0)
-			batchCount++
-		}
-		if batchCount == 0 {
-			continue
-		}
-		multi = append(multi, 0)
-		op := SHFILEOPSTRUCTW{Hwnd: mainHWND, WFunc: 3, PFrom: &multi[0], FFlags: 0x0004 | 0x0010 | 0x0040 | 0x0400}
-		r, _, _ := procSHFileOperationW.Call(uintptr(unsafe.Pointer(&op)))
-		if r != 0 {
-			return moved, fmt.Errorf("Windows 휴지통 처리 오류 코드: %d", r)
-		}
-		if op.FAnyOperationsAborted != 0 {
-			return moved, fmt.Errorf("휴지통 이동이 취소되었습니다")
-		}
-		moved += batchCount
-	}
-	return moved, nil
-}
 
-func convertImages(files []string, outDir, format string, pct int, progress func(int, int)) (int, []error) {
-	n := 0
-	var errs []error
-	for i, f := range files {
-		src, err := os.Open(f)
-		if err != nil {
-			errs = append(errs, err)
-			progress(i+1, len(files))
-			continue
-		}
-		img, _, err := image.Decode(src)
-		src.Close()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %v", f, err))
-			progress(i+1, len(files))
-			continue
-		}
-		if pct != 100 {
-			img = fastResize(img, pct)
-		}
-		if format == "jpg" {
-			img = flattenWhite(img)
-		}
-		base := strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))
-		ext := ".png"
-		if format == "jpg" {
-			ext = ".jpg"
-		}
-		dst := uniqueOutputPath(outDir, base, ext, f)
-		o, err := os.Create(dst)
-		if err != nil {
-			errs = append(errs, err)
-			progress(i+1, len(files))
-			continue
-		}
-		if format == "jpg" {
-			err = jpeg.Encode(o, img, &jpeg.Options{Quality: 92})
-		} else {
-			err = png.Encode(o, img)
-		}
-		o.Close()
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			n++
-		}
-		progress(i+1, len(files))
-	}
-	return n, errs
-}
 func fastResize(src image.Image, pct int) image.Image {
 	b := src.Bounds()
 	sw, sh := b.Dx(), b.Dy()

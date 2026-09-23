@@ -1,0 +1,65 @@
+name: Build and verify JTSN release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version already declared in app and installer source
+        required: true
+        type: string
+      create_draft_release:
+        description: Create a draft GitHub release after verification
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jtsn-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - name: Build, test, package and rebuild the source ZIP
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          ./scripts/build-release.ps1 -Version $env:RELEASE_VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JTSN-v${{ inputs.version }}
+          path: outputs/*
+          if-no-files-found: error
+
+  draft-release:
+    if: ${{ inputs.create_draft_release }}
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: JTSN-v${{ inputs.version }}
+          path: outputs
+      - name: Create a draft release for review
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+(?:\.\d+)?$') { throw 'Invalid release version' }
+          $assets = @(Get-ChildItem -LiteralPath outputs -File | ForEach-Object FullName)
+          gh release create "v$env:RELEASE_VERSION" @assets --target $env:GITHUB_SHA --title "JTSN v$env:RELEASE_VERSION" --generate-notes --draft
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }

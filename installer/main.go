@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	launcherVersion = "5.80"
+	launcherVersion = "5.81"
 	releaseAPI      = "https://api.github.com/repos/gyeongseop97/JTSN/releases/latest"
 	appFolderName   = "JTSN"
 	installedName   = "JTSN.exe"
@@ -112,8 +112,15 @@ type drawItemStruct struct {
 }
 
 func drawModernButton(lParam uintptr) bool {
-	d := (*drawItemStruct)(unsafe.Pointer(lParam))
-	if d == nil || d.HDC == 0 {
+	if lParam == 0 {
+		return false
+	}
+	var item drawItemStruct
+	// WM_DRAWITEM supplies a native pointer valid for this callback. Copy its
+	// structure through Win32 instead of converting an integer to a Go pointer.
+	syscall.NewLazyDLL("kernel32.dll").NewProc("RtlMoveMemory").Call(uintptr(unsafe.Pointer(&item)), lParam, unsafe.Sizeof(item))
+	d := &item
+	if d.HDC == 0 {
 		return false
 	}
 	primary := modernButtons[d.HwndItem]
@@ -197,12 +204,12 @@ func main() {
 	runtime.LockOSThread()
 	if len(os.Args) >= 3 && os.Args[1] == "--background-update-check" {
 		pid, _ := strconv.Atoi(os.Args[2])
-		backgroundUpdateCheck(pid)
+		withUpdateCheckLock(func() { backgroundUpdateCheck(pid) })
 		return
 	}
 	if len(os.Args) >= 3 && os.Args[1] == "--manual-update-check" {
 		pid, _ := strconv.Atoi(os.Args[2])
-		manualUpdateCheck(pid)
+		withUpdateCheckLock(func() { manualUpdateCheck(pid) })
 		return
 	}
 	if len(os.Args) >= 4 && os.Args[1] == "--apply-update" {
@@ -837,19 +844,6 @@ func copyFileProgress(src, dst string, progress func(int)) error {
 	return nil
 }
 
-func stopRunningJTSN(dst string) {
-	// Close the visible core gracefully, then terminate stale background
-	// launchers that can keep the installed JTSN.exe locked on Windows.
-	u := syscall.NewLazyDLL("user32.dll")
-	hwnd, _, _ := u.NewProc("FindWindowW").Call(uintptr(unsafe.Pointer(p16("JTSNUtilityWindow"))), 0)
-	if hwnd != 0 {
-		u.NewProc("PostMessageW").Call(hwnd, wmAppUpdateExit, 0, 0)
-	}
-	quotedPath := strings.ReplaceAll(dst, "'", "''")
-	script := fmt.Sprintf("Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '%s' -and $_.ProcessId -ne %d } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }", quotedPath, os.Getpid())
-	_ = runHidden("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-}
-
 func renameWithRetry(oldPath, newPath string) error {
 	var lastErr error
 	for i := 0; i < 30; i++ {
@@ -870,7 +864,9 @@ func replaceInstalledFile(tmp, dst string) error {
 	oldExists := false
 	if _, err := os.Stat(dst); err == nil {
 		oldExists = true
-		stopRunningJTSN(dst)
+		if err := stopRunningJTSN(dst); err != nil {
+			return err
+		}
 		if err := renameWithRetry(dst, backup); err != nil {
 			return fmt.Errorf("기존 JTSN 실행 파일을 닫거나 백업하지 못했습니다: %w", err)
 		}
@@ -928,9 +924,9 @@ func repairBundleExplorerMenuIfRegistered() {
 	}
 }
 
-func removeDesktopShortcut() {
+func removeDesktopShortcut() error {
 	script := "$d=[Environment]::GetFolderPath('Desktop');Remove-Item -LiteralPath (Join-Path $d 'JTSN.lnk') -Force -ErrorAction SilentlyContinue;Remove-Item -LiteralPath (Join-Path $d '잡툴사니.lnk') -Force -ErrorAction SilentlyContinue"
-	_ = runHidden("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	return runHidden("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
 }
 
 func registerUninstall(target string) {
@@ -948,12 +944,16 @@ func registerUninstall(target string) {
 
 func cleanupSource(source, pidText string) {
 	pid, _ := strconv.Atoi(pidText)
-	waitProcess(uint32(pid), 20*time.Second)
+	if err := waitProcess(uint32(pid), 20*time.Second); err != nil {
+		return
+	}
 	time.Sleep(300 * time.Millisecond)
 	_ = os.Remove(source + ".bak")
 	cmd := exec.Command(installedPath())
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = cmd.Start()
+	if err := cmd.Start(); err != nil {
+		message("JTSN을 시작하지 못했습니다.\n\n"+err.Error(), 0x10)
+	}
 }
 
 func startUninstall() {
@@ -965,22 +965,15 @@ func startUninstall() {
 		return
 	}
 	helper := filepath.Join(os.TempDir(), "JTSN-Uninstall.exe")
-	if copyFile(self, helper) != nil {
+	if err := copyFile(self, helper); err != nil {
+		message("제거 프로그램을 준비하지 못했습니다. 이미 열린 제거 창을 닫고 다시 시도해 주세요.\n\n"+err.Error(), 0x10)
 		return
 	}
 	cmd := exec.Command(helper, "--finish-uninstall", installDir(), strconv.Itoa(os.Getpid()))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = cmd.Start()
-}
-
-func finishUninstall(dir, pidText string) {
-	pid, _ := strconv.Atoi(pidText)
-	waitProcess(uint32(pid), 20*time.Second)
-	time.Sleep(300 * time.Millisecond)
-	removeDesktopShortcut()
-	_ = runHidden("reg.exe", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\JTSN`, "/f")
-	_ = os.RemoveAll(dir)
-	message("잡툴사니가 제거되었습니다.", 0x40)
+	if err := cmd.Start(); err != nil {
+		message("JTSN을 시작하지 못했습니다.\n\n"+err.Error(), 0x10)
+	}
 }
 
 func request(url string, limit int64) ([]byte, error) {
@@ -1138,14 +1131,9 @@ func install(r release, progress func(int, string)) error {
 	}
 	report(97, "새 버전을 적용하고 있습니다...")
 	if updateCorePID > 0 {
-		// Ask the running core to terminate rather than hide to the tray. This is
-		// only sent after the user accepted and the new installer passed SHA-256.
-		u := syscall.NewLazyDLL("user32.dll")
-		hwnd, _, _ := u.NewProc("FindWindowW").Call(uintptr(unsafe.Pointer(p16("JTSNUtilityWindow"))), 0)
-		if hwnd != 0 {
-			u.NewProc("PostMessageW").Call(hwnd, wmAppUpdateExit, 0, 0)
+		if err := closeCoreForUpdate(uint32(updateCorePID)); err != nil {
+			return err
 		}
-		waitProcess(uint32(updateCorePID), 15*time.Second)
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -1158,45 +1146,6 @@ func install(r release, progress func(int, string)) error {
 	}
 	report(100, "업데이트를 시작했습니다. 잠시 후 다시 실행됩니다.")
 	return nil
-}
-
-func applyUpdate(target, pidText string) {
-	pid, err := strconv.Atoi(pidText)
-	if err != nil {
-		return
-	}
-	waitProcess(uint32(pid), 25*time.Second)
-	time.Sleep(300 * time.Millisecond)
-	self, err := os.Executable()
-	if err != nil {
-		return
-	}
-	backup := target + ".bak"
-	_ = os.Remove(backup)
-	if err := os.Rename(target, backup); err != nil {
-		return
-	}
-	if err := copyFile(self, target); err != nil {
-		_ = os.Rename(backup, target)
-		return
-	}
-	cmd := exec.Command(target, "--post-update", backup)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := cmd.Start(); err != nil {
-		_ = os.Remove(target)
-		_ = os.Rename(backup, target)
-		_ = exec.Command(target).Start()
-	}
-}
-
-func waitProcess(pid uint32, timeout time.Duration) {
-	k := syscall.NewLazyDLL("kernel32.dll")
-	h, _, _ := k.NewProc("OpenProcess").Call(0x00100000, 0, uintptr(pid))
-	if h == 0 {
-		return
-	}
-	defer k.NewProc("CloseHandle").Call(h)
-	k.NewProc("WaitForSingleObject").Call(h, uintptr(timeout/time.Millisecond))
 }
 
 func copyFile(src, dst string) error {
@@ -1254,16 +1203,13 @@ func launchCore() {
 		return
 	}
 	p := filepath.Join(dir, "JTSN_core_v"+launcherVersion+".exe")
-	need := true
-	if st, e := os.Stat(p); e == nil && st.Size() == int64(len(b)) {
-		need = false
-	}
-	if need {
-		if os.WriteFile(p, b, 0755) != nil {
-			return
-		}
+	if err := ensureCoreFile(p, b); err != nil {
+		message("JTSN 본체를 준비하지 못했습니다. 실행 중인 도구를 닫고 다시 시도해 주세요.\n\n"+err.Error(), 0x10)
+		return
 	}
 	cmd := exec.Command(p, os.Args[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = cmd.Start()
+	if err := cmd.Start(); err != nil {
+		message("JTSN을 시작하지 못했습니다.\n\n"+err.Error(), 0x10)
+	}
 }

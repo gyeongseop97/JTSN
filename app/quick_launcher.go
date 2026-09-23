@@ -51,6 +51,7 @@ var (
 	procQuickCreateEllipticRgn = quickGDI32.NewProc("CreateEllipticRgn")
 	procQuickCombineRgn        = quickGDI32.NewProc("CombineRgn")
 	procQuickGetSystemMetrics  = quickUser32.NewProc("GetSystemMetrics")
+	procQuickMonitorFromPoint  = quickUser32.NewProc("MonitorFromPoint")
 )
 
 func ensureQuickLauncherClass() bool {
@@ -170,7 +171,9 @@ func quickApplyDonutRegion(hwnd syscall.Handle) {
 
 func showQuickLauncher() {
 	quickMenuTools = loadQuickFavorites()
+	x, y := quickLauncherPosition()
 	if quickHWND != 0 {
+		procSetWindowPos.Call(uintptr(quickHWND), 0, uintptr(x), uintptr(y), quickOuterDiameter, quickOuterDiameter, SWP_NOZORDER)
 		quickHover = -1
 		procInvalidateRect.Call(uintptr(quickHWND), 0, 0)
 		procShowWindow.Call(uintptr(quickHWND), SW_SHOW)
@@ -180,27 +183,6 @@ func showQuickLauncher() {
 	if !ensureQuickLauncherClass() {
 		showLauncherFromTray()
 		return
-	}
-
-	var pt POINT
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	x := int(pt.X) - quickOuterDiameter/2
-	y := int(pt.Y) - quickOuterDiameter/2
-
-	// Keep the whole wheel visible when invoked close to a screen edge.
-	sw, _, _ := procQuickGetSystemMetrics.Call(0)
-	sh, _, _ := procQuickGetSystemMetrics.Call(1)
-	if x < 0 {
-		x = 0
-	}
-	if y < 0 {
-		y = 0
-	}
-	if x+quickOuterDiameter > int(sw) {
-		x = int(sw) - quickOuterDiameter
-	}
-	if y+quickOuterDiameter > int(sh) {
-		y = int(sh) - quickOuterDiameter
 	}
 
 	quickHover = -1
@@ -213,6 +195,29 @@ func showQuickLauncher() {
 	procShowWindow.Call(uintptr(quickHWND), SW_SHOW)
 	procSetForegroundWindow.Call(uintptr(quickHWND))
 	procSetFocus.Call(uintptr(quickHWND))
+}
+
+func quickLauncherPosition() (int, int) {
+	var pt POINT
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	// POINT is passed by value (two signed 32-bit coordinates) on Windows x64.
+	packed := uint64(uint32(pt.X)) | uint64(uint32(pt.Y))<<32
+	monitor, _, _ := procQuickMonitorFromPoint.Call(uintptr(packed), 2)
+	mi := MONITORINFO{CbSize: uint32(unsafe.Sizeof(MONITORINFO{}))}
+	if monitor != 0 {
+		if ok, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+			return quickPositionInWorkArea(int(pt.X), int(pt.Y), mi.RcWork)
+		}
+	}
+	sw, _, _ := procQuickGetSystemMetrics.Call(0)
+	sh, _, _ := procQuickGetSystemMetrics.Call(1)
+	return quickPositionInWorkArea(int(pt.X), int(pt.Y), RECT{Right: int32(sw), Bottom: int32(sh)})
+}
+
+func quickPositionInWorkArea(cursorX, cursorY int, work RECT) (int, int) {
+	x := max(int(work.Left), min(cursorX-quickOuterDiameter/2, int(work.Right)-quickOuterDiameter))
+	y := max(int(work.Top), min(cursorY-quickOuterDiameter/2, int(work.Bottom)-quickOuterDiameter))
+	return x, y
 }
 
 func closeQuickLauncher() {
@@ -282,7 +287,7 @@ func quickToolLabel(id int) string {
 	case ID_NAV_DUP:
 		return "중복파일"
 	case ID_NAV_IMAGE:
-		return "이미지"
+		return "파일 변환"
 	case ID_NAV_COLOR:
 		return "스포이드"
 	case ID_NAV_TEXT:
@@ -564,7 +569,7 @@ func quickFavoritesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintp
 		procSetTextColor.Call(uintptr(hdc), rgb(31, 41, 55))
 		return uintptr(brushPanel)
 	case WM_DRAWITEM:
-		dis := (*DRAWITEMSTRUCT)(unsafe.Pointer(lParam))
+		dis := (*DRAWITEMSTRUCT)(winPtr(lParam))
 		if dis != nil {
 			if kind, ok := buttonKinds[dis.HwndItem]; ok {
 				drawOwnerButton(dis, kind)

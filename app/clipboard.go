@@ -169,12 +169,12 @@ func loadClipboardData() {
 	if clipConfig.RetentionDays < 1 {
 		clipConfig.RetentionDays = 30
 	}
-	if !clipConfig.Persist && launchMode == "" {
-		_ = os.Remove(clipboardRecordsPath())
-	} else if b, err := os.ReadFile(clipboardRecordsPath()); err == nil {
-		_ = json.Unmarshal(b, &clipRecords)
-	}
-	pruneClipboardLocked()
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		if !clipConfig.Persist && launchMode == "" {
+			return nil, nil
+		}
+		return pruneClipboardRecords(records, clipConfig, time.Now()), nil
+	})
 	clipLoaded = true
 }
 
@@ -192,18 +192,9 @@ func saveClipboardConfig() {
 func saveClipboardRecords() {
 	clipMu.Lock()
 	defer clipMu.Unlock()
-	saveClipboardRecordsLocked()
-}
-func saveClipboardRecordsLocked() {
-	_ = os.MkdirAll(clipboardDir(), 0700)
-	b, _ := json.Marshal(clipRecords)
-	tmp := clipboardRecordsPath() + ".tmp"
-	if os.WriteFile(tmp, b, 0600) == nil {
-		_ = os.Rename(tmp, clipboardRecordsPath())
-		if st, err := os.Stat(clipboardRecordsPath()); err == nil {
-			clipLastMod = st.ModTime()
-		}
-	}
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		return pruneClipboardRecords(records, clipConfig, time.Now()), nil
+	})
 }
 
 func initClipboardMonitor(hwnd syscall.Handle) {
@@ -214,19 +205,14 @@ func initClipboardMonitor(hwnd syscall.Handle) {
 func shutdownClipboardMonitor(hwnd syscall.Handle) {
 	procKillTimer.Call(uintptr(hwnd), ID_TIMER_CLIP_CONFIG)
 	procRemoveClipboardFormatListener.Call(uintptr(hwnd))
+	reloadClipboardConfigOnly()
 	clipMu.Lock()
+	defer clipMu.Unlock()
 	if !clipConfig.Persist {
-		for _, r := range clipRecords {
-			if r.Image != "" {
-				_ = os.Remove(filepath.Join(clipboardDir(), r.Image))
-			}
-		}
-		clipRecords = nil
-		_ = os.Remove(clipboardRecordsPath())
-	} else {
-		saveClipboardRecordsLocked()
+		changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) { return nil, nil })
 	}
-	clipMu.Unlock()
+	// Each mutation is already saved; never overwrite another window's changes on exit.
+
 }
 
 func clipboardChanged(hwnd syscall.Handle) {
@@ -361,7 +347,7 @@ func readClipboardSnapshot(hwnd syscall.Handle) (string, []byte, int, int) {
 			p, _, _ := procGlobalLockClip.Call(h)
 			sz, _, _ := procGlobalSizeClip.Call(h)
 			if p != 0 && sz > 40 {
-					b := append([]byte(nil), unsafe.Slice((*byte)(winPtr(p)), int(sz))...)
+				b := append([]byte(nil), unsafe.Slice((*byte)(winPtr(p)), int(sz))...)
 				procGlobalUnlockClip.Call(h)
 				w := int(*(*int32)(unsafe.Pointer(&b[4])))
 				hgt := int(*(*int32)(unsafe.Pointer(&b[8])))
@@ -412,7 +398,10 @@ func addClipboardText(text, source string) {
 	if excludedClipboardText(text) {
 		return
 	}
-	addClipboardRecordLocked(clipboardRecord{ID: fmt.Sprintf("%d", time.Now().UnixNano()), Kind: classifyClipboardText(text), Text: text, Created: time.Now(), Hash: h, Source: source})
+	rec := clipboardRecord{ID: fmt.Sprintf("%d", time.Now().UnixNano()), Kind: classifyClipboardText(text), Text: text, Created: time.Now(), Hash: h, Source: source}
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		return insertClipboardRecord(records, rec, clipConfig), nil
+	})
 }
 func addClipboardImage(dib []byte, w, h int, source string) {
 	if len(dib) == 0 {
@@ -422,39 +411,14 @@ func addClipboardImage(dib []byte, w, h int, source string) {
 	clipMu.Lock()
 	defer clipMu.Unlock()
 	name := hash[:20] + ".dib"
-	_ = os.MkdirAll(clipboardDir(), 0700)
-	if os.WriteFile(filepath.Join(clipboardDir(), name), dib, 0600) != nil {
-		return
-	}
-	addClipboardRecordLocked(clipboardRecord{ID: fmt.Sprintf("%d", time.Now().UnixNano()), Kind: "image", Image: name, Width: w, Height: h, Created: time.Now(), Hash: hash, Source: source})
-}
-func addClipboardRecordLocked(rec clipboardRecord) {
-	if clipConfig.RemoveDuplicate {
-		for i, r := range clipRecords {
-			if r.Hash == rec.Hash {
-				rec.Favorite = r.Favorite
-				clipRecords = append(clipRecords[:i], clipRecords[i+1:]...)
-				break
-			}
+	rec := clipboardRecord{ID: fmt.Sprintf("%d", time.Now().UnixNano()), Kind: "image", Image: name, Width: w, Height: h, Created: time.Now(), Hash: hash, Source: source}
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		// Write the shared blob while holding the same lock as reference cleanup.
+		if err := os.WriteFile(filepath.Join(clipboardDir(), name), dib, 0600); err != nil {
+			return nil, err
 		}
-	}
-	clipRecords = append([]clipboardRecord{rec}, clipRecords...)
-	pruneClipboardLocked()
-	saveClipboardRecordsLocked()
-}
-func pruneClipboardLocked() {
-	cut := time.Now().AddDate(0, 0, -clipConfig.RetentionDays)
-	keep := make([]clipboardRecord, 0, len(clipRecords))
-	for _, r := range clipRecords {
-		if !r.Favorite && (r.Created.Before(cut) || len(keep) >= clipConfig.MaxItems) {
-			if r.Image != "" {
-				_ = os.Remove(filepath.Join(clipboardDir(), r.Image))
-			}
-			continue
-		}
-		keep = append(keep, r)
-	}
-	clipRecords = keep
+		return insertClipboardRecord(records, rec, clipConfig), nil
+	})
 }
 
 func renderClipboard() {
@@ -529,6 +493,7 @@ func refreshClipboardList() {
 	q := strings.ToLower(strings.TrimSpace(getText(clipSearch)))
 	clipMu.Lock()
 	src := append([]clipboardRecord(nil), clipRecords...)
+	paused := clipConfig.Paused
 	clipMu.Unlock()
 	filtered := make([]clipboardRecord, 0, len(src))
 	for _, r := range src {
@@ -585,7 +550,7 @@ func refreshClipboardList() {
 	if oldImages != 0 {
 		procImageListDestroyClip.Call(oldImages)
 	}
-	setStatus(fmt.Sprintf("%d개 기록 표시 · 기록 %s", len(filtered), map[bool]string{true: "OFF", false: "ON"}[clipConfig.Paused]))
+	setStatus(fmt.Sprintf("%d개 기록 표시 · 기록 %s", len(filtered), map[bool]string{true: "OFF", false: "ON"}[paused]))
 	updateClipboardToggleButton()
 }
 
@@ -593,8 +558,11 @@ func updateClipboardToggleButton() {
 	if clipToggleButton == 0 {
 		return
 	}
+	clipMu.Lock()
+	paused := clipConfig.Paused
+	clipMu.Unlock()
 	text, kind := "기록 ON", BTN_PRIMARY
-	if clipConfig.Paused {
+	if paused {
 		text, kind = "기록 OFF", BTN_DANGER
 	}
 	changed := getText(clipToggleButton) != text || buttonKinds[clipToggleButton] != kind
@@ -731,8 +699,11 @@ func handleClipboardCommand(id, notify int) bool {
 		return true
 	case ID_CLIP_COPY:
 		if r, ok := selectedClipboardRecord(); ok {
-			restoreClipboardRecord(r)
-			setStatus("클립보드에 다시 복사했습니다.")
+			if restoreClipboardRecord(r) {
+				setStatus("클립보드에 다시 복사했습니다.")
+			} else {
+				setStatus("클립보드에 복사하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+			}
 		}
 		return true
 	case ID_CLIP_SETTINGS:
@@ -812,8 +783,11 @@ func clipboardHandleNotify(lParam uintptr) bool {
 	}
 	if int32(nm.Hdr.Code) == -3 {
 		if r, ok := selectedClipboardRecord(); ok {
-			restoreClipboardRecord(r)
-			setStatus("클립보드에 다시 복사했습니다.")
+			if restoreClipboardRecord(r) {
+				setStatus("클립보드에 다시 복사했습니다.")
+			} else {
+				setStatus("클립보드에 복사하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+			}
 		}
 		return true
 	}
@@ -823,68 +797,70 @@ func clipboardHandleNotify(lParam uintptr) bool {
 func deleteClipboardRecord(id string) {
 	clipMu.Lock()
 	defer clipMu.Unlock()
-	for i, r := range clipRecords {
-		if r.ID == id {
-			if r.Image != "" {
-				_ = os.Remove(filepath.Join(clipboardDir(), r.Image))
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		for i, record := range records {
+			if record.ID == id {
+				return append(records[:i], records[i+1:]...), nil
 			}
-			clipRecords = append(clipRecords[:i], clipRecords[i+1:]...)
-			break
 		}
-	}
-	saveClipboardRecordsLocked()
+		return records, nil
+	})
 }
+
 func clipboardTimerTick() {
+	clipMu.Lock()
+	configMod, recordsMod := clipConfigLastMod, clipLastMod
+	clipMu.Unlock()
 	changed := false
-	if cfgStat, cfgErr := os.Stat(clipboardConfigPath()); cfgErr == nil && cfgStat.ModTime().After(clipConfigLastMod) {
-		clipConfigLastMod = cfgStat.ModTime()
+	if st, err := os.Stat(clipboardConfigPath()); err == nil && st.ModTime().After(configMod) {
 		reloadClipboardConfigOnly()
-		changed = true
-	}
-	st, err := os.Stat(clipboardRecordsPath())
-	if err != nil {
-		if changed {
-			refreshClipboardList()
-		}
-		return
-	}
-	if st.ModTime().After(clipLastMod) {
-		clipLastMod = st.ModTime()
 		clipMu.Lock()
-		if b, e := os.ReadFile(clipboardRecordsPath()); e == nil {
-			_ = json.Unmarshal(b, &clipRecords)
-		}
+		clipConfigLastMod = st.ModTime()
 		clipMu.Unlock()
 		changed = true
+	}
+	if st, err := os.Stat(clipboardRecordsPath()); err == nil && st.ModTime().After(recordsMod) {
+		clipMu.Lock()
+		if b, err := os.ReadFile(clipboardRecordsPath()); err == nil {
+			var records []clipboardRecord
+			if json.Unmarshal(b, &records) == nil {
+				clipRecords = records
+				clipLastMod = st.ModTime()
+				changed = true
+			}
+		}
+		clipMu.Unlock()
 	}
 	if changed {
 		refreshClipboardList()
 	}
 }
+
 func toggleClipboardFavorite(id string) {
 	clipMu.Lock()
 	defer clipMu.Unlock()
-	for i := range clipRecords {
-		if clipRecords[i].ID == id {
-			clipRecords[i].Favorite = !clipRecords[i].Favorite
-			break
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		for i := range records {
+			if records[i].ID == id {
+				records[i].Favorite = !records[i].Favorite
+				break
+			}
 		}
-	}
-	saveClipboardRecordsLocked()
+		return records, nil
+	})
 }
 func deleteClipboardRecords(includeFavorites bool) {
 	clipMu.Lock()
 	defer clipMu.Unlock()
-	keep := clipRecords[:0]
-	for _, r := range clipRecords {
-		if r.Favorite && !includeFavorites {
-			keep = append(keep, r)
-		} else if r.Image != "" {
-			_ = os.Remove(filepath.Join(clipboardDir(), r.Image))
+	changeClipboardRecordsLocked(func(records []clipboardRecord) ([]clipboardRecord, error) {
+		keep := make([]clipboardRecord, 0, len(records))
+		for _, record := range records {
+			if record.Favorite && !includeFavorites {
+				keep = append(keep, record)
+			}
 		}
-	}
-	clipRecords = keep
-	saveClipboardRecordsLocked()
+		return keep, nil
+	})
 }
 
 //go:nocheckptr
@@ -987,7 +963,6 @@ func showClipboardSettingsMenu() {
 		clipConfig.ExcludedApps = nil
 		clipConfig.ExcludedPatterns = nil
 	}
-	pruneClipboardLocked()
 	clipMu.Unlock()
 	saveClipboardConfig()
 	saveClipboardRecords()

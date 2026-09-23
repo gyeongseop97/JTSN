@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -77,6 +78,18 @@ type pdfThumb struct {
 }
 type pdfRange struct{ Start, End int }
 
+type pdfAsyncResult struct {
+	token  uint64
+	count  int
+	loaded bool
+	thumbs map[int]*pdfThumb
+	status string
+}
+type pdfBatchKey struct {
+	token uint64
+	start int
+}
+
 type pdfiumFns struct {
 	dll                                                                       *syscall.DLL
 	initLib, destroyLib, loadMem, closeDoc, getPageCount, loadPage, closePage *syscall.Proc
@@ -98,7 +111,10 @@ var (
 	pdfSelectedPages = map[int]bool{}
 	pdfThumbMu       sync.Mutex
 	pdfThumbs        = map[int]*pdfThumb{}
-	pdfLoadToken     uint64
+	pdfLoadToken     atomic.Uint64
+	pdfiumMu         sync.Mutex
+	pdfPending       []pdfAsyncResult
+	pdfInFlight      = map[pdfBatchKey]bool{}
 
 	pdfModeMergeBtn, pdfModeSplitBtn, pdfModeExtractBtn       syscall.Handle
 	pdfFileInfo, pdfOutputInfo                                syscall.Handle
@@ -259,6 +275,7 @@ func pdfSwitchMode(mode int) {
 	if pdfMode == mode {
 		return
 	}
+	pdfLoadToken.Add(1)
 	pdfMode = mode
 	pdfMergeScroll, pdfDragIndex, pdfDragHover = 0, -1, -1
 	pdfPageBatch = 0
@@ -353,7 +370,7 @@ func pdfClearFiles() {
 	pdfMergeScroll = 0
 	pdfSelectedPages = map[int]bool{}
 	pdfClearThumbs()
-	pdfLoadToken++
+	pdfLoadToken.Add(1)
 	pdfUpdateFileInfo()
 	pdfUpdateOutputInfo()
 	setStatus(pdfInitialStatus())
@@ -617,36 +634,63 @@ func pdfSplitCustomRanges(q, input string, ranges []pdfRange, outDir string) err
 	return nil
 }
 
+// Workers only publish immutable results; UI state is applied by the window thread.
+func pdfQueueResult(result pdfAsyncResult) {
+	pdfThumbMu.Lock()
+	if result.token == pdfLoadToken.Load() {
+		pdfPending = append(pdfPending, result)
+	}
+	pdfThumbMu.Unlock()
+	procPostMessageW.Call(uintptr(mainHWND), WM_APP_PDFLOADED, 0, 0)
+}
+
+func pdfApplyPendingResults() bool {
+	pdfThumbMu.Lock()
+	pending := pdfPending
+	pdfPending = nil
+	pdfThumbMu.Unlock()
+	loaded := false
+	for _, result := range pending {
+		if result.token != pdfLoadToken.Load() {
+			continue
+		}
+		if result.loaded {
+			pdfPageCount = result.count
+			loaded = true
+		}
+		pdfThumbMu.Lock()
+		for page, thumb := range result.thumbs {
+			pdfThumbs[page] = thumb
+		}
+		pdfThumbMu.Unlock()
+		if result.status != "" {
+			setStatus(result.status)
+		}
+	}
+	return loaded
+}
+
 func pdfLoadSingleAsync(path string) {
-	pdfLoadToken++
-	token := pdfLoadToken
+	token := pdfLoadToken.Add(1)
 	setStatus("페이지 수와 미리보기를 준비하고 있습니다...")
 	go func() {
-		count, thumbs, err := pdfLoadWithPDFium(path, 0, 10, func(s string) { postStatus(s) })
-		if token != pdfLoadToken {
+		status := func(s string) { pdfQueueResult(pdfAsyncResult{token: token, status: s}) }
+		count, thumbs, err := pdfLoadWithPDFium(path, 0, 10, token, status)
+		if token != pdfLoadToken.Load() {
 			return
 		}
 		if err != nil {
-			// Preview failure must not break PDF operations; fall back to qpdf for page count.
-			q, qerr := ensureQPDF(func(s string, p int) { postStatus(s); postProgress(p) })
+			q, qerr := ensureQPDF(func(s string, p int) { status(s) })
 			if qerr == nil {
 				count, qerr = pdfPageCountQPDF(q, path)
 			}
 			if qerr != nil {
-				postStatus("페이지 정보를 읽지 못했습니다: " + err.Error())
+				status("페이지 정보를 읽지 못했습니다: " + qerr.Error())
 				return
 			}
-			postStatus("페이지 미리보기 엔진을 사용할 수 없어 페이지 번호로 표시합니다.")
+			status("페이지 미리보기 엔진을 사용할 수 없어 페이지 번호로 표시합니다.")
 		}
-		pdfThumbMu.Lock()
-		if token == pdfLoadToken {
-			pdfPageCount = count
-			for k, v := range thumbs {
-				pdfThumbs[k] = v
-			}
-		}
-		pdfThumbMu.Unlock()
-		procPostMessageW.Call(uintptr(mainHWND), WM_APP_PDFLOADED, 0, 0)
+		pdfQueueResult(pdfAsyncResult{token: token, count: count, loaded: true, thumbs: thumbs})
 	}()
 }
 
@@ -655,35 +699,36 @@ func pdfEnsureThumbBatch() {
 		return
 	}
 	start := pdfPageBatch*10 + 1
-	end := start + 9
-	if end > pdfPageCount {
-		end = pdfPageCount
-	}
-	missing := false
+	end := min(start+9, pdfPageCount)
+	key := pdfBatchKey{token: pdfLoadToken.Load(), start: start}
 	pdfThumbMu.Lock()
-	for p := start; p <= end; p++ {
-		if pdfThumbs[p] == nil {
+	missing := false
+	for page := start; page <= end; page++ {
+		if pdfThumbs[page] == nil {
 			missing = true
 			break
 		}
 	}
-	pdfThumbMu.Unlock()
-	if !missing {
+	if !missing || pdfInFlight[key] {
+		pdfThumbMu.Unlock()
 		return
 	}
+	pdfInFlight[key] = true
+	pdfThumbMu.Unlock()
 	path := currentFiles[0]
-	token := pdfLoadToken
 	go func() {
-		_, thumbs, err := pdfLoadWithPDFium(path, start-1, end-start+1, nil)
-		if err != nil || token != pdfLoadToken {
+		defer func() {
+			pdfThumbMu.Lock()
+			delete(pdfInFlight, key)
+			pdfThumbMu.Unlock()
+		}()
+		if key.token != pdfLoadToken.Load() {
 			return
 		}
-		pdfThumbMu.Lock()
-		for k, v := range thumbs {
-			pdfThumbs[k] = v
+		_, thumbs, err := pdfLoadWithPDFium(path, start-1, end-start+1, key.token, nil)
+		if err == nil {
+			pdfQueueResult(pdfAsyncResult{token: key.token, thumbs: thumbs})
 		}
-		pdfThumbMu.Unlock()
-		procPostMessageW.Call(uintptr(mainHWND), WM_APP_PDFTHUMBS, 0, 0)
 	}()
 }
 
@@ -705,18 +750,15 @@ func execCommand(name string, args ...string) *exec.Cmd { return exec.Command(na
 
 func pdfWindowMessage(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) (bool, uintptr) {
 	switch msg {
-	case WM_APP_PDFLOADED:
-		pdfUpdateFileInfo()
-		pdfUpdateOutputInfo()
-		if pdfMode == PDF_MODE_SPLIT {
-			pdfAutoRanges()
+	case WM_APP_PDFLOADED, WM_APP_PDFTHUMBS:
+		loaded := pdfApplyPendingResults()
+		if loaded {
+			pdfUpdateFileInfo()
+			pdfUpdateOutputInfo()
+			if pdfMode == PDF_MODE_SPLIT {
+				pdfAutoRanges()
+			}
 		}
-		if pdfMode == PDF_MODE_EXTRACT {
-			pdfEnsureThumbBatch()
-		}
-		pdfInvalidate()
-		return true, 0
-	case WM_APP_PDFTHUMBS:
 		pdfInvalidate()
 		return true, 0
 	case WM_LBUTTONDOWN:
@@ -1090,7 +1132,14 @@ func downloadAndExtractTGZ(url, root string) error {
 	return nil
 }
 
-func pdfLoadWithPDFium(path string, startZero, count int, status func(string)) (int, map[int]*pdfThumb, error) {
+func pdfLoadWithPDFium(path string, startZero, count int, token uint64, status func(string)) (int, map[int]*pdfThumb, error) {
+	// PDFium's global initialization, all API calls, and destruction must be serialized.
+	pdfiumMu.Lock()
+	defer pdfiumMu.Unlock()
+	// A request can become obsolete while waiting for another render to finish.
+	if token != pdfLoadToken.Load() {
+		return 0, nil, fmt.Errorf("취소된 PDF 미리보기 요청")
+	}
 	dllPath, err := ensurePDFium(status)
 	if err != nil {
 		return 0, nil, err
@@ -1174,6 +1223,7 @@ func (a *pdfiumFns) close() {
 		a.dll.Release()
 	}
 }
+
 //go:nocheckptr
 func (a *pdfiumFns) renderPage(doc uintptr, index int) (*pdfThumb, error) {
 	var sz FS_SIZEF

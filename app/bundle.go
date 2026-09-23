@@ -5,7 +5,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -512,7 +511,7 @@ func runBundleMove() {
 			return
 		}
 	}
-	policy := 0
+	policy := 3 // A newly appearing collision must not imply overwrite permission.
 	hasConflict := false
 	for _, e := range entries {
 		if _, err := os.Stat(filepath.Join(dest, filepath.Base(e.Path))); err == nil {
@@ -559,96 +558,13 @@ func uniqueBundleItemPath(path string, isDir bool) string {
 	}
 }
 func bundleMoveWorker(entries []bundleEntry, dest string, policy int) {
-	_ = os.MkdirAll(dest, 0755)
-	results := make([]bundleResult, 0, len(entries))
-	for _, e := range entries {
-		target := filepath.Join(dest, filepath.Base(e.Path))
-		if strings.EqualFold(filepath.Clean(e.Path), filepath.Clean(target)) {
-			results = append(results, bundleResult{e.Path, target, "원본과 대상이 같습니다"})
-			continue
-		}
-		if _, err := os.Stat(target); err == nil {
-			if policy == 1 {
-				results = append(results, bundleResult{e.Path, target, "건너뜀"})
-				continue
-			}
-			if policy == 2 {
-				target = uniqueBundleItemPath(target, e.IsDir)
-			} else {
-				_ = os.RemoveAll(target)
-			}
-		}
-		cleanSrc, cleanDest := strings.ToLower(filepath.Clean(e.Path)), strings.ToLower(filepath.Clean(dest))
-		if e.IsDir && strings.HasPrefix(cleanDest+string(os.PathSeparator), cleanSrc+string(os.PathSeparator)) {
-			results = append(results, bundleResult{e.Path, target, "대상 폴더를 원본 폴더 내부에 만들 수 없습니다"})
-			continue
-		}
-		err := moveBundlePath(e.Path, target)
-		br := bundleResult{Source: e.Path, Destination: target}
-		if err != nil {
-			br.Error = err.Error()
-		}
-		results = append(results, br)
-	}
+	results := bundleMoveEntries(entries, dest, policy)
 	bundleResultMu.Lock()
 	bundleResults = results
 	bundleResultPath = dest
 	bundleResultMu.Unlock()
 	procPostMessageW.Call(uintptr(mainHWND), WM_APP_BUNDLE_DONE, 0, 0)
 }
-func moveBundlePath(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	st, err := os.Stat(src)
-	if err != nil {
-		return err
-	}
-	if st.IsDir() {
-		if err = copyBundleDir(src, dst); err == nil {
-			err = os.RemoveAll(src)
-		}
-		return err
-	}
-	if err = copyBundleFile(src, dst, st.Mode()); err == nil {
-		err = os.Remove(src)
-	}
-	return err
-}
-func copyBundleFile(src, dst string, mode os.FileMode) error {
-	in, e := os.Open(src)
-	if e != nil {
-		return e
-	}
-	defer in.Close()
-	out, e := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
-	if e != nil {
-		return e
-	}
-	_, e = io.Copy(out, in)
-	ce := out.Close()
-	if e == nil {
-		e = ce
-	}
-	return e
-}
-func copyBundleDir(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, e := filepath.Rel(src, path)
-		if e != nil {
-			return e
-		}
-		target := filepath.Join(dst, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, info.Mode())
-		}
-		return copyBundleFile(path, target, info.Mode())
-	})
-}
-
 func bundleFinishUI() {
 	bundleResultMu.Lock()
 	results := append([]bundleResult(nil), bundleResults...)
