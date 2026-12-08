@@ -2,9 +2,6 @@ name: Publish JTSN v5.75 Clean Radial Launcher
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.release/release-v5.75.trigger'
 
 permissions:
   contents: write

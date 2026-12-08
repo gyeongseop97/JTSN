@@ -2,8 +2,6 @@ name: Build JTSN v5.69 Installer Lock Hotfix Test
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['fix/v5.69-installer-lock']
 
 permissions:
   contents: read

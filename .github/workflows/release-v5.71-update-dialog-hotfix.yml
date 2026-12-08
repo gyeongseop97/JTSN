@@ -2,9 +2,6 @@ name: Publish JTSN v5.71 Update Dialog Hotfix
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.release/release-v5.71.trigger'
 
 permissions:
   contents: write

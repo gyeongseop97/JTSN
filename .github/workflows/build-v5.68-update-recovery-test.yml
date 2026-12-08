@@ -2,9 +2,6 @@ name: Build JTSN v5.68 Update Recovery Test
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - 'fix/v5.68-update-recovery'
 
 permissions:
   contents: read

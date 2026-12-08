@@ -2,9 +2,6 @@ name: Publish JTSN v5.73 Quick Launcher
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.release/release-v5.73.trigger'
 
 permissions:
   contents: write

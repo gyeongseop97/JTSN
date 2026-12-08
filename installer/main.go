@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	launcherVersion = "5.64"
+	launcherVersion = "5.82"
 	releaseAPI      = "https://api.github.com/repos/gyeongseop97/JTSN/releases/latest"
 	appFolderName   = "JTSN"
 	installedName   = "JTSN.exe"
@@ -770,4 +770,3 @@ func launchCore() {
 		message("JTSN을 시작하지 못했습니다.\n\n"+err.Error(), 0x10)
 	}
 }
-

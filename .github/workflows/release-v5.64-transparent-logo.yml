@@ -2,9 +2,6 @@ name: Publish JTSN v5.64 Transparent Logo
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.branding/release-v5.64.trigger'
 
 permissions:
   contents: write

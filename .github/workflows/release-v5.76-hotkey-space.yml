@@ -2,9 +2,6 @@ name: Publish JTSN v5.76 Space Hotkey Support
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.release/release-v5.76.trigger'
 
 permissions:
   contents: write

@@ -2,9 +2,6 @@ name: Publish JTSN v5.78 Bundle Context Fix
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.release/release-v5.78.trigger'
 
 permissions:
   contents: write

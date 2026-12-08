@@ -2,9 +2,6 @@ name: Publish JTSN v5.66 Modern Installer
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.installer/release-v5.66.trigger'
 
 permissions:
   contents: write

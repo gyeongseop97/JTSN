@@ -2167,7 +2167,7 @@ func resizeLauncher(hwnd syscall.Handle) {
 	uiResizeWindowToDesign(hwnd, w, h)
 }
 
-const appVersion = "5.64"
+const appVersion = "5.82"
 
 const latestPatchNotes = `v5.82
 
@@ -6071,4 +6071,3 @@ func copyClipboard(s string) error {
 	}
 	return nil
 }
-

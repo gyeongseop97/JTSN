@@ -2,9 +2,6 @@ name: Publish JTSN v5.65 Launch First Hotfix
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.hotfix/release-v5.65.trigger'
 
 permissions:
   contents: write
