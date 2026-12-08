@@ -20,7 +20,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archiveStream = [IO.File]::Open($zip, [IO.FileMode]::Create)
 $archive = [IO.Compression.ZipArchive]::new($archiveStream, [IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($item in @('app', 'installer', '.github', 'scripts', 'README.md', 'RELEASE_POLICY.md', '.gitignore', '.gitattributes')) {
+    foreach ($item in @('app', 'installer', '.github', 'scripts', 'README.md', ('RELEASE_NOTES_v' + $Version + '.md'), 'RELEASE_POLICY.md', '.gitignore', '.gitattributes')) {
         $path = Join-Path $root $item
         if (-not (Test-Path -LiteralPath $path)) { continue }
         $files = if (Test-Path -LiteralPath $path -PathType Container) { @(Get-ChildItem -LiteralPath $path -File -Recurse -Force) } else { @(Get-Item -LiteralPath $path -Force) }

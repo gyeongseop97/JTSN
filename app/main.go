@@ -625,8 +625,14 @@ var toolIconFS embed.FS
 //go:embed assets/eyedropper_empty.ico
 var eyedropperIconData []byte
 
-//go:embed NotoSansKR-Variable.ttf
-var notoSansKRData []byte
+//go:embed fonts/NotoSansKR-Regular.ttf
+var notoSansKRRegular []byte
+
+//go:embed fonts/NotoSansKR-Medium.ttf
+var notoSansKRMedium []byte
+
+//go:embed fonts/NotoSansKR-SemiBold.ttf
+var notoSansKRSemiBold []byte
 
 var appIconBig, appIconSmall, appIconBrand syscall.Handle
 var eyedropperIcon syscall.Handle
@@ -635,6 +641,7 @@ var eyedropperCursor syscall.Handle
 var appBrandBitmap syscall.Handle
 var toolBitmaps = map[int]syscall.Handle{}
 var embeddedFontHandle uintptr
+var embeddedFontHandles []uintptr
 var mainHWND syscall.Handle
 var settingsHWND syscall.Handle
 var patchNotesHWND syscall.Handle
@@ -866,7 +873,7 @@ func main() {
 	// Keep the launcher canvas pure white. Owner-drawn rounded buttons expose
 	// their parent surface in the four corner pixels, so an off-white class
 	// brush shows up as unwanted grey squares around every rounded control.
-	brushBg = solidBrush(255, 255, 255)
+	brushBg = solidBrush(247, 249, 252)
 	brushPanel = solidBrush(255, 255, 255)
 	brushSidebar = solidBrush(255, 255, 255)
 	appIconBig, appIconSmall, appIconBrand = loadEmbeddedAppIcons()
@@ -925,8 +932,9 @@ func main() {
 	}
 	x, y := 120, 70
 	if launchMode != "" && launchOwnerValid {
-		x = int(launchOwner.Left) + (int(launchOwner.Right-launchOwner.Left)-w)/2
-		y = int(launchOwner.Top) + (int(launchOwner.Bottom-launchOwner.Top)-h)/2
+		ownerDPI := uiDPIForPoint(int(launchOwner.Left+launchOwner.Right)/2, int(launchOwner.Top+launchOwner.Bottom)/2)
+		x = int(launchOwner.Left) + (int(launchOwner.Right-launchOwner.Left)-uiScale(w, ownerDPI))/2
+		y = int(launchOwner.Top) + (int(launchOwner.Bottom-launchOwner.Top)-uiScale(h, ownerDPI))/2
 	}
 	topExStyle := uint32(WS_EX_COMPOSITED)
 	if launchMode != "" && (currentTool == ID_NAV_COLOR || currentTool == ID_NAV_DUP || currentTool == ID_NAV_CLIP || currentTool == ID_NAV_BUNDLE) {
@@ -1078,6 +1086,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		// Store the actual hwnd immediately so child controls created by
 		// renderTool() have the correct parent window.
 		mainHWND = hwnd
+		uiInitCreatingWindow(hwnd)
 		initFonts()
 		if launchMode == "" {
 			buildLauncher(hwnd)
@@ -1093,24 +1102,19 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case WM_SIZE:
-		if launchMode == "" && launcherBuilt {
-			var client RECT
-			procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+		if launchMode == "" && launcherBuilt && !uiIsDPIChanging(hwnd) && !uiIsViewportUpdating(hwnd) {
+			client := uiContentRect(hwnd)
 			if client.Right != launcherLayoutWidth {
 				rebuildLauncher(hwnd)
 			}
 		}
 		return 0
 	case WM_DPICHANGED:
-		// Per-Monitor V2 sends the correctly scaled window bounds here. Applying
-		// them and rebuilding the launcher prevents clipped labels and stale
-		// coordinates when the window crosses monitors with different DPI.
-		if lParam != 0 {
-			r := (*RECT)(winPtr(lParam))
-			procSetWindowPos.Call(uintptr(hwnd), 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), SWP_NOZORDER)
-		}
+		uiHandleDPIChange(hwnd, wParam, lParam)
 		if launchMode == "" && launcherBuilt {
 			rebuildLauncher(hwnd)
+		} else if launchMode != "" && currentTool == ID_NAV_CLIP && clipList != 0 {
+			refreshClipboardList()
 		}
 		return 0
 	case WM_ERASEBKGND:
@@ -1122,8 +1126,9 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		procGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&wr)))
 		x := int32(int16(lParam & 0xffff))
 		y := int32(int16((lParam >> 16) & 0xffff))
-		if y-wr.Top >= 0 && y-wr.Top < APP_CHROME_HEIGHT {
-			if x < wr.Right-144 {
+		dpi := uiWindowDPI(hwnd)
+		if y-wr.Top >= 0 && y-wr.Top < int32(uiScale(APP_CHROME_HEIGHT, dpi)) {
+			if x < wr.Left+int32(uiScale(int(uiClientRect(hwnd).Right)-144, dpi)) {
 				return HTCAPTION
 			}
 			return HTCLIENT
@@ -1158,7 +1163,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		if opaqueStatusControls[ctl] {
 			procSetBkMode.Call(uintptr(hdc), 2)
 			procSetTextColor.Call(uintptr(hdc), rgb(100, 116, 139))
-			procSetBkColor.Call(uintptr(hdc), rgb(250, 250, 249))
+			procSetBkColor.Call(uintptr(hdc), uiCanvasColor)
 			return uintptr(brushBg)
 		}
 		if transparentLabelControls[ctl] {
@@ -1218,11 +1223,9 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case WM_LBUTTONUP:
-		x := int32(int16(lParam & 0xffff))
-		y := int32(int16((lParam >> 16) & 0xffff))
+		x, y := uiMousePoint(hwnd, lParam)
 		if y >= 0 && y < APP_CHROME_HEIGHT {
-			var client RECT
-			procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+			client := uiClientRect(hwnd)
 			if x >= client.Right-48 {
 				procSendMessageW.Call(uintptr(hwnd), WM_CLOSE, 0, 0)
 				return 0
@@ -1489,10 +1492,11 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			procDeleteObject.Call(uintptr(appBrandBitmap))
 			appBrandBitmap = 0
 		}
-		if embeddedFontHandle != 0 {
-			procRemoveFontMemResourceEx.Call(embeddedFontHandle)
-			embeddedFontHandle = 0
+		for _, handle := range embeddedFontHandles {
+			procRemoveFontMemResourceEx.Call(handle)
 		}
+		embeddedFontHandles = nil
+		embeddedFontHandle = 0
 		procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -1509,7 +1513,7 @@ func initFonts() {
 	fontLauncherTitle = createFont(-25, 600, "Noto Sans KR")
 	fontLauncherSection = createFont(-19, 600, "Noto Sans KR")
 	fontLauncherCard = createFont(-17, 500, "Noto Sans KR")
-	fontLauncherSide = createFont(-16, 450, "Noto Sans KR")
+	fontLauncherSide = createFont(-16, 500, "Noto Sans KR")
 }
 func createFont(height int32, weight uintptr, face string) syscall.Handle {
 	// Force the embedded TrueType face and natural ClearType rasterization.
@@ -1530,19 +1534,24 @@ func stockHollowBrush() uintptr {
 }
 
 func loadEmbeddedFont() uintptr {
-	if len(notoSansKRData) == 0 {
+	if len(embeddedFontHandles) > 0 {
+		return embeddedFontHandles[0]
+	}
+	for _, data := range [][]byte{notoSansKRRegular, notoSansKRMedium, notoSansKRSemiBold} {
+		if len(data) == 0 {
+			continue
+		}
+		var count uint32
+		handle, _, _ := procAddFontMemResourceEx.Call(uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), 0, uintptr(unsafe.Pointer(&count)))
+		if handle != 0 {
+			embeddedFontHandles = append(embeddedFontHandles, handle)
+		}
+	}
+	if len(embeddedFontHandles) == 0 {
 		return 0
 	}
-	var count uint32
-	h, _, _ := procAddFontMemResourceEx.Call(
-		uintptr(unsafe.Pointer(&notoSansKRData[0])),
-		uintptr(len(notoSansKRData)),
-		0,
-		uintptr(unsafe.Pointer(&count)),
-	)
-	return h
+	return embeddedFontHandles[0]
 }
-
 func paintWindow(hwnd syscall.Handle) {
 	var ps PAINTSTRUCT
 	paintDC, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
@@ -1550,22 +1559,35 @@ func paintWindow(hwnd syscall.Handle) {
 		return
 	}
 	defer procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
-	var client RECT
-	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+	var device RECT
+	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&device)))
+	if device.Right <= 0 || device.Bottom <= 0 {
+		return
+	}
+	logical := uiLogicalRect(device, uiWindowDPI(hwnd))
+	paintFrame := func(dc uintptr) {
+		restore := uiBeginPaintScale(syscall.Handle(dc), hwnd)
+		paintWindowFrame(hwnd, dc, logical)
+		procSetViewportOrgEx.Call(dc, 0, 0, 0)
+		drawWindowBorder(syscall.Handle(dc), logical)
+		restore()
+	}
 	memDC, _, _ := procCreateCompatibleDC.Call(paintDC)
-	bitmap, _, _ := procCreateCompatibleBitmap.Call(paintDC, uintptr(client.Right), uintptr(client.Bottom))
+	bitmap, _, _ := procCreateCompatibleBitmap.Call(paintDC, uintptr(device.Right), uintptr(device.Bottom))
 	if memDC == 0 || bitmap == 0 {
-		paintWindowFrame(hwnd, paintDC, client)
+		if bitmap != 0 {
+			procDeleteObject.Call(bitmap)
+		}
+		if memDC != 0 {
+			procDeleteDC.Call(memDC)
+		}
+		paintFrame(paintDC)
 		return
 	}
 	oldBitmap, _, _ := procSelectObject.Call(memDC, bitmap)
-	paintWindowFrame(hwnd, memDC, client)
-	// Content painting uses a logical 42px origin below the custom title bar.
-	// Restore device coordinates before presenting the off-screen bitmap, or
-	// BitBlt would start at y=42 and crop the complete title bar.
-	procSetViewportOrgEx.Call(memDC, 0, 0, 0)
-	drawWindowBorder(syscall.Handle(memDC), client)
-	procBitBlt.Call(paintDC, 0, 0, uintptr(client.Right), uintptr(client.Bottom), memDC, 0, 0, 0x00CC0020)
+	paintFrame(memDC)
+	// No enlarged screenshot: glyphs and paths above were rendered at native DPI.
+	procBitBlt.Call(paintDC, 0, 0, uintptr(device.Right), uintptr(device.Bottom), memDC, 0, 0, SRCCOPY)
 	procSelectObject.Call(memDC, oldBitmap)
 	procDeleteObject.Call(bitmap)
 	procDeleteDC.Call(memDC)
@@ -1586,15 +1608,19 @@ func drawWindowBorder(hdc syscall.Handle, client RECT) {
 func paintWindowFrame(hwnd syscall.Handle, hdc uintptr, client RECT) {
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), uintptr(brushBg))
 	drawAppChrome(syscall.Handle(hdc), client)
-	procSetViewportOrgEx.Call(hdc, 0, APP_CHROME_HEIGHT, 0)
+	bodySave, _, _ := procUISaveDC.Call(hdc)
+	defer procUIRestoreDC.Call(hdc, bodySave)
+	gdi32.NewProc("IntersectClipRect").Call(hdc, 0, APP_CHROME_HEIGHT, uintptr(client.Right), uintptr(client.Bottom))
+	client = uiContentRect(hwnd)
+	uiSetContentOrigin(syscall.Handle(hdc), hwnd, APP_CHROME_HEIGHT)
 	client.Bottom -= APP_CHROME_HEIGHT
 
 	if launchMode == "" {
 		if launcherCompact {
 			body := RECT{0, 0, client.Right, client.Bottom}
-			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&body)), uintptr(brushPanel))
+			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&body)), uintptr(brushBg))
 			rail := RECT{0, 0, 70, client.Bottom}
-			railBrush := solidBrush(247, 248, 250)
+			railBrush := solidBrush(255, 255, 255)
 			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rail)), uintptr(railBrush))
 			procDeleteObject.Call(uintptr(railBrush))
 			pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(224, 229, 237))
@@ -1604,7 +1630,7 @@ func paintWindowFrame(hwnd syscall.Handle, hdc uintptr, client RECT) {
 			procSelectObject.Call(hdc, old)
 			procDeleteObject.Call(pen)
 			if appIconBrand != 0 {
-				procDrawIconEx.Call(hdc, 17, 16, uintptr(appIconBrand), 36, 36, 0, 0, DI_NORMAL)
+				uiDrawIcon(syscall.Handle(hdc), appIconBrand, 17, 16, 36, 36)
 			}
 			return
 		}
@@ -1670,8 +1696,7 @@ func paintWindowFrame(hwnd syscall.Handle, hdc uintptr, client RECT) {
 
 	// Rounded input surfaces are painted after custom tool canvases so their borders stay visible.
 	for _, f := range inputFrames {
-		visible, _, _ := procIsWindowVisible.Call(uintptr(f.Hwnd))
-		if visible == 0 {
+		if !uiLocalVisible(f.Hwnd) {
 			continue
 		}
 		border := rgb(222, 228, 237)
@@ -1700,8 +1725,10 @@ func drawAppChrome(hdc syscall.Handle, client RECT) {
 	procLineTo.Call(uintptr(hdc), uintptr(client.Right), APP_CHROME_HEIGHT-1)
 	procSelectObject.Call(uintptr(hdc), oldPen)
 	procDeleteObject.Call(pen)
-	if appIconSmall != 0 {
-		procDrawIconEx.Call(uintptr(hdc), 13, 9, uintptr(appIconSmall), 24, 24, 0, 0, DI_NORMAL)
+	if appIconBrand != 0 {
+		uiDrawIcon(hdc, appIconBrand, 13, 9, 24, 24)
+	} else if appIconSmall != 0 {
+		uiDrawIcon(hdc, appIconSmall, 13, 9, 24, 24)
 	}
 	title := "잡툴사니"
 	if launchMode != "" {
@@ -1718,11 +1745,19 @@ func drawAppChrome(hdc syscall.Handle, client RECT) {
 }
 
 func drawChromeGlyph(hdc syscall.Handle, glyph string, rc RECT) {
-	procSetBkMode.Call(uintptr(hdc), TRANSPARENT)
-	procSetTextColor.Call(uintptr(hdc), rgb(71, 85, 105))
-	old, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(fontButton))
-	procDrawTextW.Call(uintptr(hdc), uintptr(unsafe.Pointer(p16(glyph))), uintptr(len(syscall.StringToUTF16(glyph))-1), uintptr(unsafe.Pointer(&rc)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
-	procSelectObject.Call(uintptr(hdc), old)
+	cx, cy := float32(rc.Left+rc.Right)/2, float32(rc.Top+rc.Bottom)/2
+	switch glyph {
+	case "—":
+		drawSmoothLine(hdc, cx-5, cy+2, cx+5, cy+2, uiMutedColor, 1.25)
+	case "×":
+		drawSmoothLine(hdc, cx-4, cy-4, cx+4, cy+4, uiMutedColor, 1.25)
+		drawSmoothLine(hdc, cx+4, cy-4, cx-4, cy+4, uiMutedColor, 1.25)
+	default:
+		if glyph == "❐" {
+			drawSmoothRect(hdc, RECT{int32(cx) - 2, int32(cy) - 6, int32(cx) + 7, int32(cy) + 3}, 1, uiSurfaceColor, uiMutedColor, 1)
+		}
+		drawSmoothRect(hdc, RECT{int32(cx) - 5, int32(cy) - 4, int32(cx) + 5, int32(cy) + 6}, 1, uiSurfaceColor, uiMutedColor, 1)
+	}
 }
 
 func toggleCustomMaximize(hwnd syscall.Handle) {
@@ -1732,7 +1767,11 @@ func toggleCustomMaximize(hwnd syscall.Handle) {
 		if launchMode == "" {
 			launcherMini = customRestoreMini
 			launcherCompact = customRestoreCompact
+			w, h := launcherDesignSize()
+			uiSetDesignSize(hwnd, w, h)
 		}
+		x, y, w, h := uiFitTopLevelBounds(int(r.Left), int(r.Top), int(r.Right-r.Left), int(r.Bottom-r.Top))
+		r = RECT{int32(x), int32(y), int32(x + w), int32(y + h)}
 		procSetWindowPos.Call(uintptr(hwnd), 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0)
 		if launchMode == "" {
 			rebuildLauncher(hwnd)
@@ -1752,6 +1791,7 @@ func toggleCustomMaximize(hwnd syscall.Handle) {
 			launcherMini = false
 			launcherCompact = false
 		}
+		uiSetDesignSize(hwnd, 1160, 760+APP_CHROME_HEIGHT)
 	}
 	monitor, _, _ := procMonitorFromWindow.Call(uintptr(hwnd), 2) // nearest monitor
 	mi := MONITORINFO{CbSize: uint32(unsafe.Sizeof(MONITORINFO{}))}
@@ -1769,21 +1809,12 @@ func toggleCustomMaximize(hwnd syscall.Handle) {
 }
 
 func drawSoftCard(hdc syscall.Handle, rc RECT, radius int, borderColor, fillColor uintptr) {
-	brush := solidBrush(byte(fillColor&0xff), byte((fillColor>>8)&0xff), byte((fillColor>>16)&0xff))
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, borderColor)
-	oldB, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(brush))
-	oldP, _, _ := procSelectObject.Call(uintptr(hdc), pen)
-	procRoundRect.Call(uintptr(hdc), uintptr(rc.Left), uintptr(rc.Top), uintptr(rc.Right), uintptr(rc.Bottom), uintptr(radius), uintptr(radius))
-	procSelectObject.Call(uintptr(hdc), oldB)
-	procSelectObject.Call(uintptr(hdc), oldP)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
+	// Preserve the old GDI ellipse-diameter convention at this compatibility boundary.
+	drawSmoothRect(hdc, rc, float32(radius)/2, fillColor, borderColor, 1)
 }
 
-// Frameless popup windows do not consistently receive the normal Windows 11
-// compositor shadow. Enabling non-client rendering and extending a one-pixel
-// glass frame restores the wide native shadow without creating a separate
-// helper window that can leave a ghost behind after close or minimize.
+// Native compositor shadows retain smooth window corners.
+
 func enableNativeWindowShadow(hwnd syscall.Handle) {
 	if hwnd == 0 {
 		return
@@ -1801,21 +1832,24 @@ func drawLauncherBrand(hdc syscall.Handle) {
 }
 
 func drawLauncherBrandAt(hdc syscall.Handle, x, y int32) {
-	// Keep the complete user-supplied mark inside a generous sidebar area.
-	// The bitmap already contains safe margins; we copy it 1:1 so neither
-	// the JT/SN symbol nor the bottom wordmark is cropped or rescaled.
+	// Render the original transparent mark at the current native pixel size.
+	if drawGeneratedBrand(hdc, x, y, 112) {
+		return
+	}
+	// Keep the existing complete bitmap/icon as an allocation-failure fallback.
 	if appBrandBitmap != 0 {
 		memDC, _, _ := procCreateCompatibleDC.Call(uintptr(hdc))
 		if memDC != 0 {
 			old, _, _ := procSelectObject.Call(memDC, uintptr(appBrandBitmap))
-			procBitBlt.Call(uintptr(hdc), uintptr(x), uintptr(y), 112, 112, memDC, 0, 0, 0x00CC0020)
+			procSetStretchBltMode.Call(uintptr(hdc), 4)
+			procStretchBlt.Call(uintptr(hdc), uintptr(x), uintptr(y), 112, 112, memDC, 0, 0, 112, 112, SRCCOPY)
 			procSelectObject.Call(memDC, old)
 			procDeleteDC.Call(memDC)
 			return
 		}
 	}
 	if appIconBrand != 0 {
-		procDrawIconEx.Call(uintptr(hdc), uintptr(x+12), uintptr(y+12), uintptr(appIconBrand), 88, 88, 0, 0, DI_NORMAL)
+		uiDrawIcon(hdc, appIconBrand, x+12, y+12, 88, 88)
 	}
 }
 
@@ -1944,6 +1978,12 @@ func loadEmbeddedToolBitmaps() map[int]syscall.Handle {
 }
 
 func drawToolBitmap(hdc syscall.Handle, id int, x, y, size int32) bool {
+	if drawGeneratedToolIcon(hdc, id, x, y, size) {
+		return true
+	}
+	if drawToolVector(hdc, id, x, y, size) {
+		return true
+	}
 	bmp := toolBitmaps[id]
 	if bmp == 0 {
 		return false
@@ -1994,7 +2034,7 @@ func clearLauncherControls() {
 		delete(buttonKinds, h)
 		delete(buttonIDs, h)
 		delete(hoveredButtons, h)
-		delete(buttonOldProcs, h)
+		uiForgetHover(h)
 		procDestroyWindow.Call(uintptr(h))
 	}
 	launcherControls = nil
@@ -2110,29 +2150,44 @@ func saveLauncherMiniSetting() {
 	_ = os.WriteFile(p, b, 0644)
 }
 
-func resizeLauncher(hwnd syscall.Handle) {
-	w, h := 1160, 760+APP_CHROME_HEIGHT
+func launcherDesignSize() (int, int) {
 	if launcherCompact {
-		w, h = 660, 690+APP_CHROME_HEIGHT
-	} else if launcherMini {
-		w, h = 430, 790+APP_CHROME_HEIGHT
+		return 660, 690 + APP_CHROME_HEIGHT
 	}
-	procSetWindowPos.Call(uintptr(hwnd), 0, 0, 0, uintptr(w), uintptr(h), SWP_NOMOVE|SWP_NOZORDER)
+	if launcherMini {
+		return 430, 790 + APP_CHROME_HEIGHT
+	}
+	return 1160, 760 + APP_CHROME_HEIGHT
 }
 
-const appVersion = "5.64"
+func resizeLauncher(hwnd syscall.Handle) {
+	customMaximized = false
+	w, h := launcherDesignSize()
+	uiSetDesignSize(hwnd, w, h)
+	uiResizeWindowToDesign(hwnd, w, h)
+}
 
-const latestPatchNotes = `v5.81
+const appVersion = "5.82"
 
-• 파일 형식 변환 통합: Word·PPT·Excel → PDF, 이미지 → PDF·PNG·JPG
-• 원본을 보존하고 동명 결과는 새 이름으로 저장, 파일별 결과 안내
-• 파일명 변경과 새 폴더 묶기의 덮어쓰기·파일 손실 방지
-• 중복 파일의 전체 내용 비교 및 삭제 직전 재검증, 남길 파일 보호
-• 업데이트 종료 대상 확인 및 안전한 설치·제거 처리
-• PDF 미리보기 동시 처리, 클립보드 이미지·기록 저장 충돌 수정
-• OCR 임시 파일 정리와 숫자 모드 적용, 보조 모니터 퀵런처 개선`
+const latestPatchNotes = `v5.82
+
+• Noto Sans KR 글꼴과 화면 배율별 선명한 글자·컨트롤 적용
+• 기본형·미니형·컴팩트형, 도구와 설정 창의 카드·버튼 표현 개선
+• 기능별 새 아이콘과 부드러운 테두리·원형 퀵런처 적용
+• 작은 화면에서는 스크롤로 하단·오른쪽의 모든 조작에 접근
+• 모니터 변경 시 입력 내용·선택 유지와 클릭 좌표 정렬
+• PDF·OCR·클립보드 미리보기의 고해상도 표시 개선`
 
 const allPatchNotes = `잡툴사니 · JTSN 패치노트
+
+v5.82
+
+• Noto Sans KR 글꼴과 화면 배율별 선명한 글자·컨트롤 적용
+• 기본형·미니형·컴팩트형, 도구와 설정 창의 카드·버튼 표현 개선
+• 기능별 새 아이콘과 부드러운 테두리·원형 퀵런처 적용
+• 작은 화면에서는 스크롤로 하단·오른쪽의 모든 조작에 접근
+• 모니터 변경 시 입력 내용·선택 유지와 클릭 좌표 정렬
+• PDF·OCR·클립보드 미리보기의 고해상도 표시 개선
 
 v5.81
 
@@ -2424,13 +2479,10 @@ func openPatchNotes(latestOnly bool) {
 	var owner RECT
 	procGetWindowRect.Call(uintptr(mainHWND), uintptr(unsafe.Pointer(&owner)))
 	w, h := int32(740), int32(620)
-	x := owner.Left + (owner.Right-owner.Left-w)/2
-	y := owner.Top + (owner.Bottom-owner.Top-h)/2
+	dpi := uiWindowDPI(mainHWND)
+	x := owner.Left + (owner.Right-owner.Left-int32(uiScale(int(w), dpi)))/2
+	y := owner.Top + (owner.Bottom-owner.Top-int32(uiScale(int(h), dpi)))/2
 	patchNotesHWND = createWindow(0, "JTSNPatchNotesWindow", "JTSN 패치노트", WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN, int(x), int(y), int(w), int(h), mainHWND, 0)
-	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(w+1), uintptr(h+1), 20, 20)
-	if rgn != 0 {
-		procSetWindowRgn.Call(uintptr(patchNotesHWND), rgn, 1)
-	}
 	enableNativeWindowShadow(patchNotesHWND)
 	procShowWindow.Call(uintptr(patchNotesHWND), SW_SHOW)
 	procSetForegroundWindow.Call(uintptr(patchNotesHWND))
@@ -2448,6 +2500,9 @@ func closePatchNotes(hwnd syscall.Handle) {
 
 func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case WM_DPICHANGED:
+		uiHandleDPIChange(hwnd, wParam, lParam)
+		return 0
 	case WM_CREATE:
 		title := createWindow(0, "STATIC", "업데이트 안내", WS_CHILD|WS_VISIBLE, 30, 24, 440, 36, hwnd, 0)
 		sendFont(title, fontTitle)
@@ -2475,7 +2530,7 @@ func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) 
 		sendFont(desc, fontSmall)
 		patchNotesEdit = createWindow(0, "EDIT", content, WS_CHILD|WS_VISIBLE|WS_BORDER|WS_VSCROLL|ES_LEFT|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY, 30, editY, 670, editH, hwnd, 0)
 		sendFont(patchNotesEdit, fontNormal)
-		procSendMessageW.Call(uintptr(patchNotesEdit), EM_SETMARGINS, EC_LEFTMARGIN|EC_RIGHTMARGIN, uintptr(12|(12<<16)))
+		uiSetEditMargins(patchNotesEdit, 12, 12)
 		patchNotesControls = append(patchNotesControls, title, desc, patchNotesEdit)
 		if patchNotesCombo != 0 {
 			patchNotesControls = append(patchNotesControls, patchNotesCombo)
@@ -2492,8 +2547,11 @@ func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) 
 	case WM_PAINT:
 		var ps PAINTSTRUCT
 		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
-		var rc RECT
-		procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+		if hdc == 0 {
+			return 0
+		}
+		restore := uiBeginContentPaint(syscall.Handle(hdc), hwnd)
+		rc := uiContentRect(hwnd)
 		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), uintptr(brushPanel))
 		pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(226, 232, 240))
 		old, _, _ := procSelectObject.Call(hdc, pen)
@@ -2503,14 +2561,8 @@ func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) 
 		procDeleteObject.Call(pen)
 		// Draw inside the rounded region. A line directly on x/y=0 is clipped by
 		// SetWindowRgn and can look missing, so keep this outline two pixels in.
-		borderPen, _, _ := procCreatePen.Call(PS_SOLID, 2, rgb(148, 163, 184))
-		hollow, _, _ := procGetStockObject.Call(HOLLOW_BRUSH)
-		oldPen, _, _ := procSelectObject.Call(hdc, borderPen)
-		oldBrush, _, _ := procSelectObject.Call(hdc, hollow)
-		procRoundRect.Call(hdc, 1, 1, uintptr(rc.Right-2), uintptr(rc.Bottom-2), 18, 18)
-		procSelectObject.Call(hdc, oldBrush)
-		procSelectObject.Call(hdc, oldPen)
-		procDeleteObject.Call(borderPen)
+		drawSmoothRect(syscall.Handle(hdc), RECT{1, 1, rc.Right - 1, rc.Bottom - 1}, 9, uiNoColor, uiBorderColor, 1)
+		restore()
 		procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case WM_ERASEBKGND:
@@ -2519,7 +2571,7 @@ func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) 
 		var wr RECT
 		procGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&wr)))
 		y := int32(int16((lParam >> 16) & 0xffff))
-		if y-wr.Top < 54 {
+		if y-wr.Top >= 0 && y-wr.Top < int32(uiScale(54, uiWindowDPI(hwnd))) {
 			return HTCAPTION
 		}
 		return HTCLIENT
@@ -2560,7 +2612,7 @@ func patchNotesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) 
 			delete(buttonKinds, h)
 			delete(buttonIDs, h)
 			delete(hoveredButtons, h)
-			delete(buttonOldProcs, h)
+			uiForgetHover(h)
 		}
 		patchNotesControls = nil
 		patchNotesCheckbox = 0
@@ -2582,13 +2634,10 @@ func openSettingsWindow() {
 	var owner RECT
 	procGetWindowRect.Call(uintptr(mainHWND), uintptr(unsafe.Pointer(&owner)))
 	w, h := int32(560), int32(610)
-	x := owner.Left + (owner.Right-owner.Left-w)/2
-	y := owner.Top + (owner.Bottom-owner.Top-h)/2
+	dpi := uiWindowDPI(mainHWND)
+	x := owner.Left + (owner.Right-owner.Left-int32(uiScale(int(w), dpi)))/2
+	y := owner.Top + (owner.Bottom-owner.Top-int32(uiScale(int(h), dpi)))/2
 	settingsHWND = createWindow(0, "JTSNSettingsWindow", "JTSN 설정", WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN, int(x), int(y), int(w), int(h), mainHWND, 0)
-	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(w+1), uintptr(h+1), 20, 20)
-	if rgn != 0 {
-		procSetWindowRgn.Call(uintptr(settingsHWND), rgn, 1)
-	}
 	enableNativeWindowShadow(settingsHWND)
 	procShowWindow.Call(uintptr(settingsHWND), SW_SHOW)
 	procSetForegroundWindow.Call(uintptr(settingsHWND))
@@ -2599,13 +2648,16 @@ func clearSettingsControls() {
 		delete(buttonKinds, h)
 		delete(buttonIDs, h)
 		delete(hoveredButtons, h)
-		delete(buttonOldProcs, h)
+		uiForgetHover(h)
 	}
 	settingsControls = nil
 }
 
 func settingsWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case WM_DPICHANGED:
+		uiHandleDPIChange(hwnd, wParam, lParam)
+		return 0
 	case WM_CREATE:
 		settingsHotkeyEdit = createWindow(0, "EDIT", launcherHotkey, WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL|ES_READONLY, 166, 330, 358, 36, hwnd, ID_SETTINGS_HOTKEY_EDIT)
 		sendFont(settingsHotkeyEdit, fontNormal)
@@ -2626,7 +2678,7 @@ func settingsWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) ui
 		var wr RECT
 		procGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&wr)))
 		y := int32(int16((lParam >> 16) & 0xffff))
-		if y-wr.Top < 52 {
+		if y-wr.Top >= 0 && y-wr.Top < int32(uiScale(52, uiWindowDPI(hwnd))) {
 			return HTCAPTION
 		}
 		return HTCLIENT
@@ -2707,8 +2759,13 @@ func paintSettingsWindow(hwnd syscall.Handle) {
 		return
 	}
 	defer procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
-	var client RECT
-	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+	restore := uiBeginContentPaint(syscall.Handle(hdc), hwnd)
+	defer restore()
+	client := uiContentRect(hwnd)
+	paintSettingsFrame(hwnd, hdc, client)
+}
+
+func paintSettingsFrame(hwnd syscall.Handle, hdc uintptr, client RECT) {
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), uintptr(brushPanel))
 	drawSoftCard(syscall.Handle(hdc), RECT{0, 0, client.Right, client.Bottom}, 18, rgb(205, 213, 225), rgb(255, 255, 255))
 	left := RECT{1, 52, 136, client.Bottom - 1}
@@ -2730,7 +2787,7 @@ func paintSettingsWindow(hwnd syscall.Handle) {
 	drawSettingsText(syscall.Handle(hdc), "사용할 메인 화면 형태를 선택하세요.", RECT{166, 102, 500, 126}, fontSmall, rgb(100, 116, 139))
 	drawSettingsText(syscall.Handle(hdc), "선택한 화면은 다음 실행에도 유지됩니다.", RECT{166, 262, 510, 286}, fontSmall, rgb(100, 116, 139))
 	drawSettingsText(syscall.Handle(hdc), "퀵런처 호출 단축키", RECT{166, 292, 420, 322}, fontLauncherSection, rgb(17, 24, 39))
-	drawSettingsText(syscall.Handle(hdc), "단축키는 마우스 주변 도넛 퀵런처를 호출합니다. 표시할 기능은 아래에서 선택하세요.", RECT{166, 362, 530, 386}, fontSmall, rgb(100, 116, 139))
+	drawSettingsText(syscall.Handle(hdc), "마우스 주변에서 즐겨찾기 도구를 실행합니다.", RECT{166, 362, 530, 386}, fontSmall, rgb(100, 116, 139))
 }
 
 func drawSettingsText(hdc syscall.Handle, text string, rc RECT, font syscall.Handle, color uintptr) {
@@ -2867,8 +2924,7 @@ func buildLauncher(hwnd syscall.Handle) {
 		buildMiniLauncher(hwnd)
 		return
 	}
-	var client RECT
-	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+	client := uiContentRect(hwnd)
 	launcherLayoutWidth = client.Right
 	logicalBottom := int(client.Bottom) - APP_CHROME_HEIGHT
 	contentLeft, contentRight := 282, int(client.Right)-28
@@ -2918,10 +2974,10 @@ func buildLauncher(hwnd syscall.Handle) {
 			launcherSearchRebuilding = true
 			launcherSearchHandle = createWindow(0, "EDIT", launcherSearchQuery, WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL, contentRight-318, 27, 208, 32, hwnd, ID_LAUNCH_SEARCH)
 			sendFont(launcherSearchHandle, fontNormal)
-			procSendMessageW.Call(uintptr(launcherSearchHandle), EM_SETMARGINS, EC_LEFTMARGIN|EC_RIGHTMARGIN, uintptr(12|(12<<16)))
+			uiSetEditMargins(launcherSearchHandle, 12, 12)
 			launcherSearchRebuilding = false
 		} else {
-			procSetWindowPos.Call(uintptr(launcherSearchHandle), 0, uintptr(contentRight-318), 27+APP_CHROME_HEIGHT, 208, 32, 0)
+			uiMoveChildLogical(launcherSearchHandle, contentRight-318, 27+APP_CHROME_HEIGHT, 208, 32)
 			procShowWindow.Call(uintptr(launcherSearchHandle), SW_SHOW)
 		}
 	} else if launcherSearchHandle != 0 {
@@ -2999,8 +3055,7 @@ func buildLauncher(hwnd syscall.Handle) {
 }
 
 func buildCompactLauncher(hwnd syscall.Handle) {
-	var client RECT
-	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+	client := uiContentRect(hwnd)
 	launcherLayoutWidth = client.Right
 	contentW := int(client.Right) - 110
 	cardGap := 10
@@ -3038,12 +3093,11 @@ func buildCompactLauncher(hwnd syscall.Handle) {
 	} else {
 		launcherLabel(hwnd, "최근 실행한 도구가 없습니다.", startX, recentTop+32, contentW, 42, fontSmall, true, false)
 	}
-	launcherLabel(hwnd, "JTSN v"+appVersion, 7, int(client.Bottom)-APP_CHROME_HEIGHT-26, 90, 20, fontSmall, true, true)
+	launcherLabel(hwnd, "v"+appVersion, 8, int(client.Bottom)-APP_CHROME_HEIGHT-26, 54, 20, fontSmall, true, true)
 }
 
 func buildMiniLauncher(hwnd syscall.Handle) {
-	var client RECT
-	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+	client := uiContentRect(hwnd)
 	launcherLayoutWidth = client.Right
 	x := (int(client.Right) - 374) / 2
 	if x < 20 {
@@ -3174,7 +3228,7 @@ func panelEdit(text string, x, y, w, h int, multiline, readonly bool, id int) sy
 	}
 	hnd := createWindow(0, "EDIT", text, style, ix, iy, iw, ih, mainHWND, uintptr(id))
 	sendFont(hnd, fontNormal)
-	procSendMessageW.Call(uintptr(hnd), EM_SETMARGINS, EC_LEFTMARGIN|EC_RIGHTMARGIN, uintptr(6|(6<<16)))
+	uiSetEditMargins(hnd, 6, 6)
 	panelControls[hnd] = true
 	dynamicControls = append(dynamicControls, hnd)
 	inputFrames = append(inputFrames, inputFrame{Hwnd: hnd, Rect: RECT{int32(x), int32(y), int32(x + w), int32(y + h)}})
@@ -3381,7 +3435,7 @@ func renderColor() {
 		dynamicControls = append(dynamicControls, h)
 	}
 
-	statusHandle = panelSmall("스포이드를 누른 채 드래그하고, 원하는 색에서 놓으세요.", 26, 492, 326, 28, true)
+	statusHandle = panelSmall("드래그한 뒤 원하는 색 위에서 놓으세요.", 26, 492, 326, 28, true)
 	progressHandle = 0
 	progressLabelHandle = 0
 	currentHex = "#FFFFFF"
@@ -3711,7 +3765,7 @@ func handleColor(id int) {
 	}
 	switch id {
 	case ID_BTN_CAPTURE:
-		setStatus("스포이드 아이콘을 누른 채 화면 위로 드래그해 주세요.")
+		setStatus("스포이드를 누른 채 화면 위로 드래그하세요.")
 	case ID_BTN_COPY:
 		if currentHex == "" {
 			info("먼저 색상을 추출해 주세요.")
@@ -4079,7 +4133,7 @@ func createDuplicateList(x, y, w, h int) syscall.Handle {
 
 func listViewAddColumn(hwnd syscall.Handle, index int, text string, width int) {
 	p := p16(text)
-	c := LVCOLUMNW{Mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM, Fmt: LVCFMT_LEFT, Cx: int32(width), PszText: p, ISubItem: int32(index)}
+	c := LVCOLUMNW{Mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM, Fmt: LVCFMT_LEFT, Cx: uiListColumnWidth(hwnd, index, width), PszText: p, ISubItem: int32(index)}
 	procSendMessageW.Call(uintptr(hwnd), LVM_INSERTCOLUMNW, uintptr(index), uintptr(unsafe.Pointer(&c)))
 }
 
@@ -4172,9 +4226,25 @@ func createWindow(exStyle uint32, class, text string, style uint32, x, y, w, h i
 	if parent == mainHWND && style&WS_CHILD != 0 {
 		y += APP_CHROME_HEIGHT
 	}
+	finishCreation := uiPushCreationDesign(style, x, y, w, h)
+	defer finishCreation()
+	px, py, pw, ph := uiPrepareCreate(parent, style, x, y, w, h)
+	scrollable := style&WS_CHILD == 0 && class != quickClassName
+	if scrollable {
+		px, py, pw, ph = uiFitTopLevelBounds(px, py, pw, ph)
+	}
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	hwnd, _, _ := procCreateWindowExW.Call(uintptr(exStyle), uintptr(unsafe.Pointer(p16(class))), uintptr(unsafe.Pointer(p16(text))), uintptr(style), uintptr(x), uintptr(y), uintptr(w), uintptr(h), uintptr(parent), id, hInst, 0)
-	return syscall.Handle(hwnd)
+	hwnd, _, _ := procCreateWindowExW.Call(uintptr(exStyle), uintptr(unsafe.Pointer(p16(class))), uintptr(unsafe.Pointer(p16(text))), uintptr(style), uintptr(px), uintptr(py), uintptr(pw), uintptr(ph), uintptr(parent), id, hInst, 0)
+	handle := syscall.Handle(hwnd)
+	uiTrackWindow(handle, parent, style, x, y, w, h)
+	if scrollable && handle != 0 {
+		chrome := 0
+		if class == "JTSNUtilityWindow" {
+			chrome = APP_CHROME_HEIGHT
+		}
+		uiEnableScrollWindow(handle, chrome)
+	}
+	return handle
 }
 func createLabel(parent syscall.Handle, text string, x, y, w, h int, font syscall.Handle, muted, sidebar bool) syscall.Handle {
 	hnd := createWindow(WS_EX_TRANSPARENT, "STATIC", text, WS_CHILD|WS_VISIBLE, x, y, w, h, parent, 0)
@@ -4243,14 +4313,28 @@ func buttonWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uint
 		}
 	}
 	switch msg {
+	case WM_TIMER:
+		if wParam == uiHoverTimer {
+			uiAdvanceHover(hwnd)
+			return 0
+		}
+	case 0x0082: // WM_NCDESTROY
+		// Forward final destruction through the existing subclass chain before
+		// discarding its pointer, so DPI tracking and native resources are freed.
+		defer func() { delete(buttonOldProcs, hwnd) }()
+		uiForgetHover(hwnd)
+	case 0x0007, 0x0008: // WM_SETFOCUS / WM_KILLFOCUS
+		procInvalidateRect.Call(uintptr(hwnd), 0, 0)
 	case WM_MOUSEMOVE:
 		if !hoveredButtons[hwnd] {
+			uiAnimateHover(hwnd, true)
 			hoveredButtons[hwnd] = true
 			tme := TRACKMOUSEEVENT{CbSize: uint32(unsafe.Sizeof(TRACKMOUSEEVENT{})), DwFlags: TME_LEAVE, HwndTrack: hwnd}
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			procInvalidateRect.Call(uintptr(hwnd), 0, 0)
 		}
 	case WM_MOUSELEAVE:
+		uiAnimateHover(hwnd, false)
 		hoveredButtons[hwnd] = false
 		procInvalidateRect.Call(uintptr(hwnd), 0, 0)
 	case WM_SETCURSOR:
@@ -4268,7 +4352,7 @@ func buttonWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uint
 }
 func sendFont(hwnd, font syscall.Handle) {
 	if hwnd != 0 && font != 0 {
-		procSendMessageW.Call(uintptr(hwnd), WM_SETFONT, uintptr(font), 1)
+		uiSendFont(hwnd, font)
 	}
 }
 func setText(hwnd syscall.Handle, s string) {
@@ -4387,11 +4471,11 @@ func drawOwnerButton(dis *DRAWITEMSTRUCT, kind int) {
 	if dis == nil {
 		return
 	}
-	// A BS_OWNERDRAW control has its own rectangular surface. Clear that
-	// surface to the same white as the launcher before painting the rounded
-	// shape; otherwise the four corner pixels retain the class brush and look
-	// like grey boxes around the button.
-	procFillRect.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(&dis.RcItem)), uintptr(brushPanel))
+	var restore func()
+	dis, restore = uiOwnerDraw(dis)
+	defer restore()
+	uiOwnerBackground(dis, kind)
+	defer uiDrawFocus(dis)
 	if kind == BTN_COLOR_SWATCH {
 		drawColorSwatch(dis)
 		return
@@ -4434,105 +4518,51 @@ func drawOwnerButton(dis *DRAWITEMSTRUCT, kind int) {
 	}
 	pressed := dis.ItemState&ODS_SELECTED != 0
 	disabled := dis.ItemState&ODS_DISABLED != 0
-	hovered := hoveredButtons[dis.HwndItem]
-	launcherCard := kind == BTN_NAV && launchMode == ""
-
-	fr, fg, fb := byte(255), byte(255), byte(255)
-	br, bg, bb := byte(222), byte(228), byte(237)
-	tr, tg, tb := byte(45), byte(55), byte(72)
-	if launcherCard {
-		if hovered {
-			fr, fg, fb = 246, 249, 255
-			br, bg, bb = 177, 198, 255
+	hover := uiHoverAmount(dis.HwndItem)
+	fill, border, textColor := uiSurfaceColor, uiBorderColor, uiTextColor
+	switch kind {
+	case BTN_PRIMARY:
+		fill = uiMix(uiAccentColor, rgb(29, 78, 216), hover)
+		border, textColor = fill, uiSurfaceColor
+		if pressed {
+			fill, border = rgb(30, 64, 175), rgb(30, 64, 175)
 		}
-	} else if kind == BTN_COMBO {
-		fr, fg, fb = 255, 255, 255
-		br, bg, bb = 218, 225, 235
-		tr, tg, tb = 31, 41, 55
-		if hovered {
-			fr, fg, fb = 250, 252, 255
-			br, bg, bb = 126, 157, 242
+	case BTN_DANGER:
+		fill = uiMix(rgb(255, 247, 247), rgb(254, 234, 234), hover)
+		border, textColor = rgb(252, 205, 205), rgb(185, 28, 28)
+		if pressed {
+			fill = rgb(254, 226, 226)
 		}
-	} else if kind == BTN_PRIMARY {
-		fr, fg, fb = 47, 97, 235
-		br, bg, bb = 47, 97, 235
-		tr, tg, tb = 255, 255, 255
-		if hovered {
-			fr, fg, fb = 38, 84, 220
+	default:
+		fill = uiMix(uiSurfaceColor, rgb(241, 245, 251), hover)
+		border = uiMix(uiBorderColor, rgb(172, 191, 219), hover)
+		if pressed {
+			fill = rgb(232, 239, 249)
+			border = rgb(148, 173, 209)
 		}
-	} else if kind == BTN_DANGER {
-		fr, fg, fb = 255, 247, 247
-		br, bg, bb = 254, 202, 202
-		tr, tg, tb = 190, 24, 24
-		if hovered {
-			fr, fg, fb = 254, 238, 238
-		}
-	} else {
-		if hovered {
-			fr, fg, fb = 247, 249, 252
-			br, bg, bb = 184, 198, 219
-		}
-	}
-	if pressed {
-		fr = byte(int(fr) * 94 / 100)
-		fg = byte(int(fg) * 94 / 100)
-		fb = byte(int(fb) * 94 / 100)
 	}
 	if disabled {
-		fr, fg, fb = 235, 239, 244
-		tr, tg, tb = 148, 163, 184
+		fill, border, textColor = rgb(241, 244, 248), rgb(232, 237, 243), rgb(153, 164, 181)
 	}
-
-	brush := solidBrush(fr, fg, fb)
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(br, bg, bb))
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(brush))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	radius := uintptr(12)
-	if launcherCard {
-		radius = 16
-	}
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left), uintptr(dis.RcItem.Top), uintptr(dis.RcItem.Right), uintptr(dis.RcItem.Bottom), radius, radius)
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
-
+	drawSmoothRect(dis.HDC, dis.RcItem, 8, fill, border, 1)
 	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-	txt := getText(dis.HwndItem)
-	oldF, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontButton))
-	procSetTextColor.Call(uintptr(dis.HDC), rgb(tr, tg, tb))
+	text := getText(dis.HwndItem)
+	oldFont, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontButton))
+	defer procSelectObject.Call(uintptr(dis.HDC), oldFont)
+	procSetTextColor.Call(uintptr(dis.HDC), textColor)
+	rc := dis.RcItem
 	if kind == BTN_COMBO {
-		oldF2, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontNormal))
-		rc := dis.RcItem
+		procSelectObject.Call(uintptr(dis.HDC), uintptr(fontNormal))
 		rc.Left += 12
-		rc.Right -= 38
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(txt))), uintptr(len(syscall.StringToUTF16(txt))-1), uintptr(unsafe.Pointer(&rc)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-		procSetTextColor.Call(uintptr(dis.HDC), rgb(100, 116, 139))
-		arrow := "⌄"
-		ar := dis.RcItem
-		ar.Left = ar.Right - 34
-		ar.Right -= 8
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(arrow))), uintptr(len(syscall.StringToUTF16(arrow))-1), uintptr(unsafe.Pointer(&ar)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
-		procSelectObject.Call(uintptr(dis.HDC), oldF2)
-	} else if launcherCard {
-		rc := dis.RcItem
-		rc.Left += 22
-		rc.Right -= 48
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(txt))), uintptr(len(syscall.StringToUTF16(txt))-1), uintptr(unsafe.Pointer(&rc)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-		// Subtle chevron reinforces that each row opens its own tool window.
-		procSetTextColor.Call(uintptr(dis.HDC), rgb(132, 145, 164))
-		chev := "›"
-		cr := dis.RcItem
-		cr.Left = cr.Right - 38
-		cr.Right -= 14
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(chev))), uintptr(len(syscall.StringToUTF16(chev))-1), uintptr(unsafe.Pointer(&cr)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+		rc.Right -= 34
+		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&rc)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+		uiChevron(dis.HDC, float32(dis.RcItem.Right-20), float32(dis.RcItem.Top+dis.RcItem.Bottom)/2, true, textColor)
 	} else {
-		rc := dis.RcItem
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(txt))), uintptr(len(syscall.StringToUTF16(txt))-1), uintptr(unsafe.Pointer(&rc)), DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+		rc.Left += 8
+		rc.Right -= 8
+		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&rc)), DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 	}
-	procSelectObject.Call(uintptr(dis.HDC), oldF)
 }
-
 func drawSettingsOption(dis *DRAWITEMSTRUCT) {
 	id := buttonIDs[dis.HwndItem]
 	selected := (id == ID_SETTINGS_MINI && launcherMini) || (id == ID_SETTINGS_COMPACT && launcherCompact) || (id == ID_SETTINGS_STANDARD && !launcherMini && !launcherCompact)
@@ -4548,26 +4578,13 @@ func drawSettingsOption(dis *DRAWITEMSTRUCT) {
 	drawSoftCard(dis.HDC, dis.RcItem, 16, border, fill)
 	// Radio/check indicator.
 	cx, cy := dis.RcItem.Left+24, dis.RcItem.Top+25
-	outer := solidBrush(255, 255, 255)
-	penColor := rgb(148, 163, 184)
+	outer, penColor := uiSurfaceColor, rgb(148, 163, 184)
 	if selected {
-		outer = solidBrush(38, 105, 235)
-		penColor = rgb(38, 105, 235)
+		outer, penColor = uiAccentColor, uiAccentColor
 	}
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, penColor)
-	ob, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(outer))
-	op, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procEllipse.Call(uintptr(dis.HDC), uintptr(cx-9), uintptr(cy-9), uintptr(cx+9), uintptr(cy+9))
-	procSelectObject.Call(uintptr(dis.HDC), ob)
-	procSelectObject.Call(uintptr(dis.HDC), op)
-	procDeleteObject.Call(uintptr(outer))
-	procDeleteObject.Call(pen)
+	drawSmoothEllipse(dis.HDC, RECT{cx - 9, cy - 9, cx + 9, cy + 9}, outer, penColor, 1.5)
 	if selected {
-		inner := solidBrush(255, 255, 255)
-		ib, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(inner))
-		procEllipse.Call(uintptr(dis.HDC), uintptr(cx-3), uintptr(cy-3), uintptr(cx+3), uintptr(cy+3))
-		procSelectObject.Call(uintptr(dis.HDC), ib)
-		procDeleteObject.Call(uintptr(inner))
+		drawSmoothEllipse(dis.HDC, RECT{cx - 3, cy - 3, cx + 3, cy + 3}, uiSurfaceColor, uiNoColor, 0)
 	}
 	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
 	procSetTextColor.Call(uintptr(dis.HDC), rgb(17, 24, 39))
@@ -4647,236 +4664,144 @@ func launcherSidebarGlyph(id int) string {
 func drawLauncherSidebarButton(dis *DRAWITEMSTRUCT) {
 	id := buttonIDs[dis.HwndItem]
 	active := id == launcherCategory
-	hovered := hoveredButtons[dis.HwndItem]
-	pressed := dis.ItemState&ODS_SELECTED != 0
-
-	fr, fg, fb := byte(255), byte(255), byte(255)
-	tr, tg, tb := byte(31), byte(41), byte(55)
-	if hovered {
-		fr, fg, fb = 247, 250, 255
-	}
+	fill := uiMix(uiSurfaceColor, rgb(244, 247, 252), uiHoverAmount(dis.HwndItem))
+	color := uiMutedColor
 	if active {
-		fr, fg, fb = 38, 105, 235
-		tr, tg, tb = 255, 255, 255
+		fill = uiAccentSoftColor
+		color = uiAccentColor
 	}
-	if pressed {
-		fr = byte(int(fr) * 94 / 100)
-		fg = byte(int(fg) * 94 / 100)
-		fb = byte(int(fb) * 94 / 100)
+	if dis.ItemState&ODS_SELECTED != 0 {
+		fill = rgb(221, 233, 253)
 	}
-	brush := solidBrush(fr, fg, fb)
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(fr, fg, fb))
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(brush))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left), uintptr(dis.RcItem.Top), uintptr(dis.RcItem.Right), uintptr(dis.RcItem.Bottom), 14, 14)
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
-
-	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-	procSetTextColor.Call(uintptr(dis.HDC), rgb(tr, tg, tb))
-	oldF, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontLauncherSide))
-	glyph := launcherSidebarGlyph(id)
+	drawSmoothRect(dis.HDC, dis.RcItem, 9, fill, uiNoColor, 0)
+	if active {
+		drawSmoothRect(dis.HDC, RECT{dis.RcItem.Left + 1, dis.RcItem.Top + 13, dis.RcItem.Left + 4, dis.RcItem.Bottom - 13}, 1.5, uiAccentColor, uiNoColor, 0)
+	}
 	gr := dis.RcItem
-	gr.Left += 15
-	gr.Right = gr.Left + 30
-	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(glyph))), uintptr(len(syscall.StringToUTF16(glyph))-1), uintptr(unsafe.Pointer(&gr)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+	gr.Left += 14
+	gr.Right = gr.Left + 28
+	drawNavigationIcon(dis.HDC, id, gr, color)
+	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
+	procSetTextColor.Call(uintptr(dis.HDC), color)
+	old, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontLauncherSide))
 	text := getText(dis.HwndItem)
-	trc := dis.RcItem
-	trc.Left += 54
-	trc.Right -= 10
-	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&trc)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-	procSelectObject.Call(uintptr(dis.HDC), oldF)
+	rc := dis.RcItem
+	rc.Left += 54
+	rc.Right -= 12
+	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&rc)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+	procSelectObject.Call(uintptr(dis.HDC), old)
 }
 
 func drawLauncherCardButton(dis *DRAWITEMSTRUCT) {
 	id := buttonIDs[dis.HwndItem]
-	hovered := hoveredButtons[dis.HwndItem]
-	pressed := dis.ItemState&ODS_SELECTED != 0
-	fill := rgb(255, 255, 255)
-	border := rgb(225, 231, 239)
-	if hovered {
-		fill = rgb(242, 247, 255)
-		border = rgb(75, 127, 235)
+	hover := uiHoverAmount(dis.HwndItem)
+	fill := uiMix(uiSurfaceColor, rgb(249, 251, 255), hover)
+	border := uiMix(uiBorderColor, rgb(145, 177, 235), hover)
+	if dis.ItemState&ODS_SELECTED != 0 {
+		fill = rgb(237, 244, 255)
+		border = rgb(111, 153, 229)
 	}
-	if pressed {
-		fill = rgb(241, 246, 255)
-	}
-	cardRc := dis.RcItem
-	lift := int32(0)
-	if hovered && !pressed {
-		shadowRc := dis.RcItem
-		shadowRc.Top += 4
-		drawSoftCard(dis.HDC, shadowRc, 18, rgb(220, 226, 236), rgb(232, 236, 243))
-		cardRc.Bottom -= 4
-		lift = 2
-	}
-	drawSoftCard(dis.HDC, cardRc, 18, border, fill)
-
-	w := dis.RcItem.Right - dis.RcItem.Left
-	h := dis.RcItem.Bottom - dis.RcItem.Top
-	cx := dis.RcItem.Left + w/2
-	iconSize := int32(68)
-	iconTop := dis.RcItem.Top + 9 - lift
-	compactCard := h <= 106 || w < 230
-	if compactCard {
-		iconSize = 52
-		iconTop = dis.RcItem.Top + 7 - lift
-	}
-	if h <= 88 || w < 190 {
-		iconSize = 42
-		iconTop = dis.RcItem.Top + 6 - lift
-	}
-	if !drawToolBitmap(dis.HDC, id, cx-iconSize/2, iconTop, iconSize) {
-		code, r, g, b := launcherToolVisual(id)
-		icon := RECT{cx - iconSize/2, iconTop, cx + iconSize/2, iconTop + iconSize}
-		ib := solidBrush(r, g, b)
-		ip, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(r, g, b))
-		oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(ib))
-		oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), ip)
-		procRoundRect.Call(uintptr(dis.HDC), uintptr(icon.Left), uintptr(icon.Top), uintptr(icon.Right), uintptr(icon.Bottom), 15, 15)
-		procSelectObject.Call(uintptr(dis.HDC), oldB)
-		procSelectObject.Call(uintptr(dis.HDC), oldP)
-		procDeleteObject.Call(uintptr(ib))
-		procDeleteObject.Call(ip)
-		procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-		procSetTextColor.Call(uintptr(dis.HDC), rgb(255, 255, 255))
-		oldIconF, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontButton))
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(code))), uintptr(len(syscall.StringToUTF16(code))-1), uintptr(unsafe.Pointer(&icon)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
-		procSelectObject.Call(uintptr(dis.HDC), oldIconF)
-	}
-
-	title := getText(dis.HwndItem)
+	rc := dis.RcItem
+	drawSmoothRect(dis.HDC, rc, 12, fill, border, 1)
+	w, h := rc.Right-rc.Left, rc.Bottom-rc.Top
+	text := getText(dis.HwndItem)
 	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-	procSetTextColor.Call(uintptr(dis.HDC), rgb(17, 24, 39))
-	titleFont := fontLauncherCard
-	if compactCard {
-		titleFont = fontButton
-	}
-	if h <= 88 || w < 190 {
-		titleFont = fontSmall
-	}
-	oldF, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(titleFont))
-	tr := dis.RcItem
-	if h <= 88 || w < 190 {
-		tr.Top = dis.RcItem.Top + 50 - lift
-		tr.Bottom = dis.RcItem.Bottom - 5 - lift
-	} else if compactCard {
-		tr.Top = dis.RcItem.Top + 63 - lift
-		tr.Bottom = dis.RcItem.Bottom - 7 - lift
+	procSetTextColor.Call(uintptr(dis.HDC), uiTextColor)
+	titleRect := rc
+	font := fontLauncherCard
+	flags := uintptr(DT_CENTER | DT_WORDBREAK)
+	if h <= 88 {
+		iconSize := int32(38)
+		drawToolBitmap(dis.HDC, id, rc.Left+12, rc.Top+(h-iconSize)/2, iconSize)
+		titleRect.Left += 62
+		titleRect.Right -= 12
+		titleRect.Top += 14
+		titleRect.Bottom -= 12
+		font = fontSmall
+		flags = DT_LEFT | DT_WORDBREAK
 	} else {
-		tr.Top += 82 - lift
-		tr.Bottom -= 12 + lift
+		iconSize := int32(48)
+		drawToolBitmap(dis.HDC, id, rc.Left+(w-iconSize)/2, rc.Top+16, iconSize)
+		titleRect.Top += 76
+		titleRect.Bottom -= 10
+		titleRect.Left += 12
+		titleRect.Right -= 12
+		if w < 230 {
+			font = fontButton
+		}
 	}
-	tr.Left += 10
-	tr.Right -= 10
-	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(title))), uintptr(len(syscall.StringToUTF16(title))-1), uintptr(unsafe.Pointer(&tr)), DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-	procSelectObject.Call(uintptr(dis.HDC), oldF)
+	old, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(font))
+	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&titleRect)), flags)
+	procSelectObject.Call(uintptr(dis.HDC), old)
 	if launcherFavoriteEditing && launcherCategory == ID_SIDE_FAVORITES {
-		buttonRadius := int32(10)
-		cx, cy := dis.RcItem.Right-20, dis.RcItem.Top+20
-		if compactCard {
-			buttonRadius = 8
-			cx, cy = dis.RcItem.Right-15, dis.RcItem.Top+15
-		}
-		red := byte(220)
-		if hovered {
-			red = 190
-		}
-		b := solidBrush(red, 38, 38)
-		p, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(red, 38, 38))
-		ob, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(b))
-		op, _, _ := procSelectObject.Call(uintptr(dis.HDC), p)
-		procEllipse.Call(uintptr(dis.HDC), uintptr(cx-buttonRadius), uintptr(cy-buttonRadius), uintptr(cx+buttonRadius), uintptr(cy+buttonRadius))
-		procSelectObject.Call(uintptr(dis.HDC), ob)
-		procSelectObject.Call(uintptr(dis.HDC), op)
-		procDeleteObject.Call(uintptr(b))
-		procDeleteObject.Call(p)
-		wp, _, _ := procCreatePen.Call(PS_SOLID, 2, rgb(255, 255, 255))
-		oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), wp)
-		lineHalf := int32(5)
-		if compactCard {
-			lineHalf = 4
-		}
-		procMoveToEx.Call(uintptr(dis.HDC), uintptr(cx-lineHalf), uintptr(cy), 0)
-		procLineTo.Call(uintptr(dis.HDC), uintptr(cx+lineHalf+1), uintptr(cy))
-		procSelectObject.Call(uintptr(dis.HDC), oldP)
-		procDeleteObject.Call(wp)
+		cx, cy := rc.Right-18, rc.Top+18
+		drawSmoothEllipse(dis.HDC, RECT{cx - 9, cy - 9, cx + 9, cy + 9}, rgb(239, 68, 68), uiNoColor, 0)
+		drawSmoothLine(dis.HDC, float32(cx-4), float32(cy), float32(cx+4), float32(cy), uiSurfaceColor, 1.5)
 	}
 }
 
 func drawLauncherRecentButton(dis *DRAWITEMSTRUCT) {
 	id := buttonIDs[dis.HwndItem]
-	hovered := hoveredButtons[dis.HwndItem]
-	fill := rgb(255, 255, 255)
-	border := rgb(255, 255, 255)
-	if hovered {
-		fill = rgb(242, 247, 255)
-		border = rgb(151, 181, 244)
+	hover := uiHoverAmount(dis.HwndItem)
+	fill, border := uiMix(uiSurfaceColor, uiAccentSoftColor, hover), uiNoColor
+	if launcherCompact {
+		border = uiBorderColor
 	}
-	// No hard border: the common recent tray already provides the container.
-	brush := solidBrush(byte(fill&0xff), byte((fill>>8)&0xff), byte((fill>>16)&0xff))
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, border)
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(brush))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left), uintptr(dis.RcItem.Top), uintptr(dis.RcItem.Right), uintptr(dis.RcItem.Bottom), 12, 12)
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
-
-	if !drawToolBitmap(dis.HDC, id, dis.RcItem.Left+8, dis.RcItem.Top+7, 46) {
-		code, _, _, _ := launcherToolVisual(id)
-		icon := RECT{dis.RcItem.Left + 10, dis.RcItem.Top + 11, dis.RcItem.Left + 48, dis.RcItem.Top + 49}
-		procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-		procSetTextColor.Call(uintptr(dis.HDC), rgb(71, 85, 105))
-		oldF, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontSmall))
-		procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(code))), uintptr(len(syscall.StringToUTF16(code))-1), uintptr(unsafe.Pointer(&icon)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
-		procSelectObject.Call(uintptr(dis.HDC), oldF)
+	if dis.ItemState&ODS_SELECTED != 0 {
+		fill = rgb(221, 233, 253)
 	}
-
-	title := getText(dis.HwndItem)
+	drawSmoothRect(dis.HDC, dis.RcItem, 9, fill, border, 1)
+	h := dis.RcItem.Bottom - dis.RcItem.Top
+	size := int32(32)
+	if h >= 58 {
+		size = 38
+	}
+	drawToolBitmap(dis.HDC, id, dis.RcItem.Left+12, dis.RcItem.Top+(h-size)/2, size)
+	text := getText(dis.HwndItem)
+	rc := dis.RcItem
+	rc.Left += size + 24
+	rc.Right -= 12
+	if launcherMini {
+		rc.Right -= 22
+		uiChevron(dis.HDC, float32(dis.RcItem.Right-18), float32(dis.RcItem.Top+dis.RcItem.Bottom)/2, false, uiMix(uiMutedColor, uiAccentColor, hover))
+	}
 	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-	procSetTextColor.Call(uintptr(dis.HDC), rgb(31, 41, 55))
-	oldT, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontSmall))
-	tr := dis.RcItem
-	tr.Left += 58
-	tr.Right -= 6
-	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(title))), uintptr(len(syscall.StringToUTF16(title))-1), uintptr(unsafe.Pointer(&tr)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-	procSelectObject.Call(uintptr(dis.HDC), oldT)
+	procSetTextColor.Call(uintptr(dis.HDC), uiTextColor)
+	font := fontSmall
+	if launcherMini {
+		font = fontButton
+	}
+	old, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(font))
+	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&rc)), DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+	procSelectObject.Call(uintptr(dis.HDC), old)
 }
 
 func byteToColorRef(r, g, b byte) uintptr { return rgb(r, g, b) }
 
 func drawLauncherGhostButton(dis *DRAWITEMSTRUCT) {
-	hovered := hoveredButtons[dis.HwndItem]
-	pressed := dis.ItemState&ODS_SELECTED != 0
-	fr, fg, fb := byte(255), byte(255), byte(255)
-	br, bg, bb := byte(222), byte(228), byte(237)
-	if hovered {
-		fr, fg, fb = 247, 250, 255
-		br, bg, bb = 188, 204, 230
+	hover := uiHoverAmount(dis.HwndItem)
+	fill := uiMix(uiSurfaceColor, rgb(241, 245, 251), hover)
+	if dis.ItemState&ODS_SELECTED != 0 {
+		fill = rgb(229, 237, 250)
 	}
-	if pressed {
-		fr, fg, fb = 239, 245, 255
+	drawSmoothRect(dis.HDC, dis.RcItem, 8, fill, uiMix(uiBorderColor, rgb(179, 198, 227), hover), 1)
+	text := getText(dis.HwndItem)
+	if text == "★" {
+		drawNavigationIcon(dis.HDC, ID_SIDE_FAVORITES, dis.RcItem, uiAccentColor)
+		return
 	}
-	brush := solidBrush(fr, fg, fb)
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(br, bg, bb))
-	ob, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(brush))
-	op, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left), uintptr(dis.RcItem.Top), uintptr(dis.RcItem.Right), uintptr(dis.RcItem.Bottom), 12, 12)
-	procSelectObject.Call(uintptr(dis.HDC), ob)
-	procSelectObject.Call(uintptr(dis.HDC), op)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
+	if text == "×" {
+		drawChromeGlyph(dis.HDC, text, dis.RcItem)
+		return
+	}
 	procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
-	procSetTextColor.Call(uintptr(dis.HDC), rgb(55, 65, 81))
-	oldF, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontSmall))
-	txt := getText(dis.HwndItem)
-	r := dis.RcItem
-	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(txt))), uintptr(len(syscall.StringToUTF16(txt))-1), uintptr(unsafe.Pointer(&r)), DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-	procSelectObject.Call(uintptr(dis.HDC), oldF)
+	procSetTextColor.Call(uintptr(dis.HDC), uiTextColor)
+	old, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(fontSmall))
+	rc := dis.RcItem
+	rc.Left += 6
+	rc.Right -= 6
+	procDrawTextW.Call(uintptr(dis.HDC), uintptr(unsafe.Pointer(p16(text))), uintptr(len(syscall.StringToUTF16(text))-1), uintptr(unsafe.Pointer(&rc)), DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+	procSelectObject.Call(uintptr(dis.HDC), old)
 }
 
 func openFiles(title, filterSpec string) []string {
@@ -6001,15 +5926,7 @@ func updateEyedropperFromCursor(commit bool) {
 }
 
 func drawColorSwatch(dis *DRAWITEMSTRUCT) {
-	brush := solidBrush(eyedropperFinalR, eyedropperFinalG, eyedropperFinalB)
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(214, 222, 233))
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(brush))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left), uintptr(dis.RcItem.Top), uintptr(dis.RcItem.Right), uintptr(dis.RcItem.Bottom), 16, 16)
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
+	drawSmoothRect(dis.HDC, dis.RcItem, 8, rgb(eyedropperFinalR, eyedropperFinalG, eyedropperFinalB), uiBorderColor, 1)
 }
 
 func drawColorHistoryChip(dis *DRAWITEMSTRUCT) {
@@ -6025,28 +5942,16 @@ func drawColorHistoryChip(dis *DRAWITEMSTRUCT) {
 	} else if hoveredButtons[dis.HwndItem] {
 		border = rgb(125, 164, 255)
 	}
-	brush := solidBrush(fr, fg, fb)
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 2, border)
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(brush))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
 	r := dis.RcItem
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(r.Left+1), uintptr(r.Top+1), uintptr(r.Right-1), uintptr(r.Bottom-1), 7, 7)
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(brush))
-	procDeleteObject.Call(pen)
+	r.Left++
+	r.Top++
+	r.Right--
+	r.Bottom--
+	drawSmoothRect(dis.HDC, r, 4, rgb(fr, fg, fb), border, 1.5)
 }
 
 func drawColorPreview(dis *DRAWITEMSTRUCT) {
-	bg := solidBrush(248, 250, 253)
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(218, 225, 235))
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(bg))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procRoundRect.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left), uintptr(dis.RcItem.Top), uintptr(dis.RcItem.Right), uintptr(dis.RcItem.Bottom), 14, 14)
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(bg))
-	procDeleteObject.Call(pen)
+	drawSmoothRect(dis.HDC, dis.RcItem, 8, rgb(248, 250, 253), uiBorderColor, 1)
 
 	if !eyedropperPreviewReady {
 		procSetBkMode.Call(uintptr(dis.HDC), TRANSPARENT)
@@ -6114,7 +6019,7 @@ func drawEyedropperButton(dis *DRAWITEMSTRUCT) {
 		if h := dis.RcItem.Bottom - dis.RcItem.Top - 12; h < size {
 			size = h
 		}
-		procDrawIconEx.Call(uintptr(dis.HDC), uintptr(dis.RcItem.Left+6), uintptr(dis.RcItem.Top+6+yOffset), uintptr(eyedropperIcon), uintptr(size), uintptr(size), 0, 0, DI_NORMAL)
+		uiDrawIcon(dis.HDC, eyedropperIcon, dis.RcItem.Left+6, dis.RcItem.Top+6+yOffset, size, size)
 	} else {
 		drawChromeGlyph(dis.HDC, "⌁", dis.RcItem)
 	}
@@ -6166,4 +6071,3 @@ func copyClipboard(s string) error {
 	}
 	return nil
 }
-

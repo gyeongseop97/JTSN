@@ -1,10 +1,22 @@
 # JTSN · 잡툴사니
 
-Windows 업무용 도구 모음입니다. 현재 소스 버전은 **v5.81**입니다.
+Windows 업무용 도구 모음입니다. 현재 소스 버전은 **v5.82**입니다.
 
 ## 설치와 업데이트
 
 [최신 릴리스](https://github.com/gyeongseop97/JTSN/releases/latest)의 `JTSN_Setup_v*.exe`를 실행합니다. 설치된 프로그램의 설정에서 업데이트를 확인할 수 있습니다. 업데이트는 이 저장소의 GitHub Releases에서만 내려받으며 SHA-256을 검증합니다.
+
+## v5.82 화면 개선
+
+- 기본형·미니형·컴팩트형과 각 도구의 공통 색상, 버튼, 카드, 입력 영역을 정리했습니다.
+- Noto Sans KR Regular/Medium/SemiBold를 내장합니다. PC에 폰트를 설치하지 않아도 동일한 글꼴을 사용합니다.
+- 기능별 생성형 투명 PNG 아이콘 11개를 포함하고 화면 배율에 맞춰 고품질로 그립니다.
+- 도형은 GDI+ 안티앨리어싱, 글자는 TrueType/ClearType, 각 프레임은 화면의 실제 해상도로 렌더링합니다.
+- 화면 배율이나 모니터가 바뀌면 글꼴·도형·입력 위치를 다시 맞춥니다. 작업 영역보다 큰 창은 스크롤로 접근할 수 있도록 처리합니다.
+- 원형 퀵런처는 투명도 기반 가장자리를 사용하며 PDF·OCR·클립보드 미리보기의 표시 품질을 개선했습니다.
+- 설치·업데이트 창도 같은 글꼴과 버튼 규칙을 사용합니다. Windows가 제공하는 파일 선택창 등은 시스템 표시 설정을 따릅니다.
+
+구조·간격 참고: [Fluent 2 Layout](https://fluent2.microsoft.design/layout), [Typography](https://fluent2.microsoft.design/typography), [Shapes](https://fluent2.microsoft.design/shapes/). Mobbin 검색은 연결 요금제 제한으로 참고 화면을 열지 못했습니다.
 
 ## 파일 형식 변환
 
@@ -44,17 +56,17 @@ cd app
 go test ./...
 go vet ./...
 cd ..
-./scripts/build-release.ps1 -Version 5.81
+./scripts/build-release.ps1 -Version 5.82
 ```
 
 배포 스크립트는 본체와 설치 프로그램의 버전을 확인하고 테스트·정적 검사·빌드·패키징을 수행합니다. 기존 저장소의 복구용 본체 EXE를 변경하지 않고 임시 작업 폴더에서 새 본체 하나만 내장합니다. 소스 ZIP을 다시 풀어 빌드한 설치 파일의 SHA-256까지 비교합니다.
 
 생성물은 `outputs/`에 저장됩니다.
 
-- `JTSN_Setup_v5.81.exe`
-- `JTSN_Setup_v5.81.exe.sha256.txt`
-- `JTSN_v5.81_FULL_SOURCE.zip`
-- `JTSN_v5.81_SHA256SUMS.txt`
+- `JTSN_Setup_v5.82.exe`
+- `JTSN_Setup_v5.82.exe.sha256.txt`
+- `JTSN_v5.82_FULL_SOURCE.zip`
+- `JTSN_v5.82_SHA256SUMS.txt`
 
 `.github/workflows/release.yml`은 수동 실행으로 동일 검증을 수행하고 선택적으로 초안 릴리스를 만듭니다. 상세 원칙은 [RELEASE_POLICY.md](RELEASE_POLICY.md)를 참고하세요.
 

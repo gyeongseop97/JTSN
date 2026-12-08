@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	launcherVersion = "5.64"
+	launcherVersion = "5.82"
 	releaseAPI      = "https://api.github.com/repos/gyeongseop97/JTSN/releases/latest"
 	appFolderName   = "JTSN"
 	installedName   = "JTSN.exe"
@@ -101,62 +101,7 @@ var (
 	updateCorePID  int
 	installErrMu   sync.Mutex
 	installErr     error
-	modernButtons  = map[uintptr]bool{}
 )
-
-type drawItemStruct struct {
-	CtlType, CtlID, ItemID, ItemAction, ItemState uint32
-	HwndItem, HDC                                 uintptr
-	Left, Top, Right, Bottom                      int32
-	ItemData                                      uintptr
-}
-
-func drawModernButton(lParam uintptr) bool {
-	if lParam == 0 {
-		return false
-	}
-	var item drawItemStruct
-	// WM_DRAWITEM supplies a native pointer valid for this callback. Copy its
-	// structure through Win32 instead of converting an integer to a Go pointer.
-	syscall.NewLazyDLL("kernel32.dll").NewProc("RtlMoveMemory").Call(uintptr(unsafe.Pointer(&item)), lParam, unsafe.Sizeof(item))
-	d := &item
-	if d.HDC == 0 {
-		return false
-	}
-	primary := modernButtons[d.HwndItem]
-	g := syscall.NewLazyDLL("gdi32.dll")
-	u := syscall.NewLazyDLL("user32.dll")
-	fill := uintptr(0x00FFFFFF)
-	line := uintptr(0x00E4DED8)
-	textColor := uintptr(0x00443A32)
-	if primary {
-		fill, line, textColor = 0x00EF6F2E, 0x00EF6F2E, 0x00FFFFFF
-	}
-	if d.ItemState&odsSelected != 0 {
-		if primary {
-			fill = 0x00D85B1D
-			line = 0x00D85B1D
-		} else {
-			fill = 0x00F6F3F0
-		}
-	}
-	brush, _, _ := g.NewProc("CreateSolidBrush").Call(fill)
-	pen, _, _ := g.NewProc("CreatePen").Call(0, 1, line)
-	oldBrush, _, _ := g.NewProc("SelectObject").Call(d.HDC, brush)
-	oldPen, _, _ := g.NewProc("SelectObject").Call(d.HDC, pen)
-	g.NewProc("RoundRect").Call(d.HDC, uintptr(d.Left), uintptr(d.Top), uintptr(d.Right), uintptr(d.Bottom), 18, 18)
-	g.NewProc("SelectObject").Call(d.HDC, oldBrush)
-	g.NewProc("SelectObject").Call(d.HDC, oldPen)
-	g.NewProc("DeleteObject").Call(brush)
-	g.NewProc("DeleteObject").Call(pen)
-	g.NewProc("SetBkMode").Call(d.HDC, 1)
-	g.NewProc("SetTextColor").Call(d.HDC, textColor)
-	buf := make([]uint16, 128)
-	n, _, _ := u.NewProc("GetWindowTextW").Call(d.HwndItem, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	r := struct{ Left, Top, Right, Bottom int32 }{d.Left, d.Top, d.Right, d.Bottom}
-	u.NewProc("DrawTextW").Call(d.HDC, uintptr(unsafe.Pointer(&buf[0])), n, uintptr(unsafe.Pointer(&r)), dtCenter|dtVCenter|dtSingleLine)
-	return true
-}
 
 func p16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
@@ -178,30 +123,17 @@ func loadInstallerBrandIcon(size int) uintptr {
 }
 
 func message(text string, flags uintptr) uintptr {
-	u := syscall.NewLazyDLL("user32.dll")
-	r, _, _ := u.NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(p16(text))), uintptr(unsafe.Pointer(p16("JTSN · 잡툴사니 업데이트"))), flags)
-	return r
+	return showInstallerDialog("JTSN · 잡툴사니", text, flags)
 }
 
 func askUpdate(title, content string) bool {
-	comctl32 := syscall.NewLazyDLL("comctl32.dll")
-	button := int32(0)
-	hr, _, _ := comctl32.NewProc("TaskDialog").Call(
-		0, 0,
-		uintptr(unsafe.Pointer(p16("JTSN · 잡툴사니"))),
-		uintptr(unsafe.Pointer(p16(title))),
-		uintptr(unsafe.Pointer(p16(content))),
-		0x0002|0x0004, 0,
-		uintptr(unsafe.Pointer(&button)),
-	)
-	if int32(hr) < 0 {
-		return message(title+"\n\n"+content, 0x00000004|0x00000020) == 6
-	}
-	return button == 6
+	return showInstallerDialog(title, content, 0x00000004|0x00000020) == 6
 }
 
 func main() {
 	runtime.LockOSThread()
+	configureInstallerDPI()
+	defer closeInstallerUIResources()
 	if len(os.Args) >= 3 && os.Args[1] == "--background-update-check" {
 		pid, _ := strconv.Atoi(os.Args[2])
 		withUpdateCheckLock(func() { backgroundUpdateCheck(pid) })
@@ -403,223 +335,6 @@ func ensureInstalled() bool {
 	return false
 }
 
-func runInstallWizard(self, want string) bool {
-	installerSelf, installerWant = self, want
-	installing, installOK, installDone = false, false, false
-	setInstallError(nil)
-
-	user32 := syscall.NewLazyDLL("user32.dll")
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	gdi32 := syscall.NewLazyDLL("gdi32.dll")
-	comctl32 := syscall.NewLazyDLL("comctl32.dll")
-	_ = comctl32.Load()
-	comctl32.NewProc("InitCommonControls").Call()
-
-	type wndClassEx struct {
-		Size, Style         uint32
-		WndProc             uintptr
-		ClsExtra, WndExtra  int32
-		Instance, Icon      uintptr
-		Cursor, Background  uintptr
-		MenuName, ClassName uintptr
-		IconSm              uintptr
-	}
-	type point struct{ X, Y int32 }
-	type msg struct {
-		HWnd, Message, WParam, LParam uintptr
-		Time                          uint32
-		Pt                            point
-		Private                       uint32
-	}
-
-	defWindowProc := user32.NewProc("DefWindowProcW")
-	postQuit := user32.NewProc("PostQuitMessage")
-	destroyWindow := user32.NewProc("DestroyWindow")
-	setText := user32.NewProc("SetWindowTextW")
-	enableWindow := user32.NewProc("EnableWindow")
-	sendMessage := user32.NewProc("SendMessageW")
-	postMessage := user32.NewProc("PostMessageW")
-	createBrush := gdi32.NewProc("CreateSolidBrush")
-	brandBrush, _, _ := createBrush.Call(0x00EF6F2E)
-	headerBrush, _, _ := createBrush.Call(0x00FCFAF8)
-	whiteBrush, _, _ := createBrush.Call(0x00FFFFFF)
-	surfaceBrush, _, _ := createBrush.Call(0x00F8F6F3)
-	setTextColor := gdi32.NewProc("SetTextColor")
-	setBkColor := gdi32.NewProc("SetBkColor")
-	var headerBand, headerTitle, headerSub, accentBar, logoText, logoIconCtl uintptr
-
-	wndProc := syscall.NewCallback(func(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
-		switch m {
-		case wmDrawItem:
-			if drawModernButton(lp) {
-				return 1
-			}
-		case wmCtlColorStatic:
-			if lp == accentBar {
-				setBkColor.Call(wp, 0x00EF6F2E)
-				return brandBrush
-			}
-			if lp == headerBand || lp == headerTitle || lp == logoText || lp == logoIconCtl {
-				setTextColor.Call(wp, 0x0037291F)
-				setBkColor.Call(wp, 0x00FCFAF8)
-				if lp == logoText {
-					setTextColor.Call(wp, 0x00EF6F2E)
-				}
-				return headerBrush
-			}
-			if lp == headerSub {
-				setTextColor.Call(wp, 0x008B7464)
-				setBkColor.Call(wp, 0x00FCFAF8)
-				return headerBrush
-			}
-			setTextColor.Call(wp, 0x00352A20)
-			setBkColor.Call(wp, 0x00FFFFFF)
-			return whiteBrush
-		case wmCtlColorEdit:
-			setTextColor.Call(wp, 0x00443A32)
-			setBkColor.Call(wp, 0x00FAF7F4)
-			return surfaceBrush
-		case wmCommand:
-			id := int(wp & 0xffff)
-			if id == idInstall && installDone {
-				destroyWindow.Call(hwnd)
-				return 0
-			}
-			if id == idInstall && !installing {
-				installing = true
-				enableWindow.Call(installBtnHWND, 0)
-				enableWindow.Call(cancelBtnHWND, 0)
-				setText.Call(statusHWND, uintptr(unsafe.Pointer(p16("설치 파일을 복사하고 있습니다..."))))
-				go func() {
-					err := copyFileProgress(installerSelf, installerWant, func(percent int) {
-						postMessage.Call(installerHWND, wmAppProgress, uintptr(percent), 0)
-					})
-					setInstallError(err)
-					if err != nil {
-						postMessage.Call(installerHWND, wmAppDone, 0, 0)
-						return
-					}
-					postMessage.Call(installerHWND, wmAppDone, 1, 0)
-				}()
-				return 0
-			}
-			if id == idCancel && !installing {
-				destroyWindow.Call(hwnd)
-				return 0
-			}
-		case wmAppProgress:
-			sendMessage.Call(progressHWND, pbmSetPos, wp, 0)
-			setText.Call(statusHWND, uintptr(unsafe.Pointer(p16(fmt.Sprintf("설치 중... %d%%", wp)))))
-			return 0
-		case wmAppDone:
-			if wp == 1 {
-				installOK = true
-				installDone = true
-				installing = false
-				sendMessage.Call(progressHWND, pbmSetPos, 100, 0)
-				setText.Call(statusHWND, uintptr(unsafe.Pointer(p16("설치가 완료되었습니다. [완료]를 누르면 JTSN이 실행됩니다."))))
-				setText.Call(installBtnHWND, uintptr(unsafe.Pointer(p16("완료"))))
-				enableWindow.Call(installBtnHWND, 1)
-				user32.NewProc("ShowWindow").Call(cancelBtnHWND, 0)
-			} else {
-				installing = false
-				enableWindow.Call(installBtnHWND, 1)
-				enableWindow.Call(cancelBtnHWND, 1)
-				setText.Call(statusHWND, uintptr(unsafe.Pointer(p16("설치하지 못했습니다. 다시 시도해 주세요."))))
-				detail := "알 수 없는 오류"
-				if err := getInstallError(); err != nil {
-					detail = err.Error()
-				}
-				message("JTSN 설치에 실패했습니다.\n\n"+detail+"\n\n실행 중인 JTSN을 종료한 뒤 [설치 시작]을 다시 눌러 주세요.", 0x10)
-			}
-			return 0
-		case wmClose:
-			if !installing {
-				destroyWindow.Call(hwnd)
-			}
-			return 0
-		case wmDestroy:
-			postQuit.Call(0)
-			return 0
-		}
-		r, _, _ := defWindowProc.Call(hwnd, uintptr(m), wp, lp)
-		return r
-	})
-
-	hInstance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
-	brandIcon := loadInstallerBrandIcon(64)
-	className := p16("JTSNInstallerWindow")
-	wc := wndClassEx{Size: uint32(unsafe.Sizeof(wndClassEx{})), WndProc: wndProc, Instance: hInstance, Icon: brandIcon, Background: 6, ClassName: uintptr(unsafe.Pointer(className)), IconSm: brandIcon}
-	user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
-
-	create := user32.NewProc("CreateWindowExW")
-	installerHWND, _, _ = create.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(p16("JTSN 설치"))), 0x00CA0000,
-		uintptr(0x80000000), uintptr(0x80000000), 720, 500, 0, 0, hInstance, 0)
-	if installerHWND == 0 {
-		if message("JTSN을 다음 위치에 설치합니다.\n\n"+filepath.Dir(want)+"\n\n설치하시겠습니까?", 0x24) != 6 {
-			return false
-		}
-		if err := os.MkdirAll(filepath.Dir(want), 0755); err != nil {
-			return false
-		}
-		return copyFile(self, want) == nil
-	}
-	rgn, _, _ := gdi32.NewProc("CreateRoundRectRgn").Call(0, 0, 721, 501, 28, 28)
-	user32.NewProc("SetWindowRgn").Call(installerHWND, rgn, 1)
-
-	makeFont := func(height int, weight int) uintptr {
-		font, _, _ := gdi32.NewProc("CreateFontW").Call(^uintptr(height-1), 0, 0, 0, uintptr(weight), 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(p16("Segoe UI"))))
-		return font
-	}
-	bodyFont, titleFont, subFont, buttonFont, labelFont := makeFont(16, 400), makeFont(30, 700), makeFont(15, 400), makeFont(16, 600), makeFont(14, 600)
-	add := func(class, text string, style uintptr, x, y, w, h int, id, font uintptr) uintptr {
-		child, _, _ := create.Call(0, uintptr(unsafe.Pointer(p16(class))), uintptr(unsafe.Pointer(p16(text))), style|0x40000000|0x10000000,
-			uintptr(x), uintptr(y), uintptr(w), uintptr(h), installerHWND, id, hInstance, 0)
-		sendMessage.Call(child, wmSetFont, font, 1)
-		return child
-	}
-	headerBand = add("STATIC", "", 0, 0, 0, 720, 122, 0, bodyFont)
-	logoIconCtl = add("STATIC", "", 0x00000003, 40, 27, 64, 64, 0, bodyFont)
-	if headerIcon := loadInstallerBrandIcon(56); headerIcon != 0 {
-		sendMessage.Call(logoIconCtl, 0x0170, headerIcon, 0)
-	}
-	headerTitle = add("STATIC", "잡툴사니 설치", 0, 124, 25, 500, 38, 0, titleFont)
-	headerSub = add("STATIC", "JTSN을 설치하고 자동 업데이트를 준비합니다", 0, 125, 68, 500, 24, 0, subFont)
-
-	add("STATIC", "설치 경로", 0, 42, 150, 120, 22, 0, labelFont)
-	add("EDIT", filepath.Dir(want), 0x00800800, 42, 177, 636, 38, 0, subFont)
-	add("STATIC", "기본 설치 위치이며, 설치 후 바탕화면 바로가기가 자동으로 생성됩니다.", 0, 42, 222, 636, 24, 0, subFont)
-
-	add("STATIC", "설치 상태", 0, 42, 270, 120, 22, 0, labelFont)
-	progressHWND = add("msctls_progress32", "", 0, 42, 299, 636, 12, 0, bodyFont)
-	sendMessage.Call(progressHWND, pbmSetRange32, 0, 100)
-	sendMessage.Call(progressHWND, pbmSetBarColor, 0, 0x00EF6F2E)
-	sendMessage.Call(progressHWND, pbmSetBkColor, 0, 0x00ECE8E4)
-	statusHWND = add("STATIC", "설치 준비가 완료되었습니다. 아래 버튼을 눌러 시작하세요.", 0, 42, 323, 636, 28, 0, subFont)
-	add("STATIC", "✓ 프로그램 파일 검증   ·   ✓ 자동 업데이트 지원   ·   ✓ 사용자 영역 설치", 0, 42, 361, 636, 24, 0, subFont)
-
-	cancelBtnHWND = add("BUTTON", "취소", bsOwnerDraw|0x00008000, 426, 411, 106, 44, idCancel, buttonFont)
-	installBtnHWND = add("BUTTON", "설치 시작", bsOwnerDraw|0x00008000, 544, 411, 134, 44, idInstall, buttonFont)
-	modernButtons[installBtnHWND] = true
-	modernButtons[cancelBtnHWND] = false
-
-	user32.NewProc("ShowWindow").Call(installerHWND, 5)
-	user32.NewProc("UpdateWindow").Call(installerHWND)
-	var m msg
-	getMessage := user32.NewProc("GetMessageW")
-	translate := user32.NewProc("TranslateMessage")
-	dispatch := user32.NewProc("DispatchMessageW")
-	for {
-		r, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
-			break
-		}
-		translate.Call(uintptr(unsafe.Pointer(&m)))
-		dispatch.Call(uintptr(unsafe.Pointer(&m)))
-	}
-	return installOK
-}
-
 func setUpdateResult(status string, err error) {
 	updateMu.Lock()
 	updateStatus = status
@@ -631,164 +346,6 @@ func getUpdateResult() (string, error) {
 	updateMu.Lock()
 	defer updateMu.Unlock()
 	return updateStatus, updateErr
-}
-
-func runUpdateProgress(r release) error {
-	setUpdateResult("업데이트를 준비하고 있습니다...", nil)
-
-	user32 := syscall.NewLazyDLL("user32.dll")
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	gdi32 := syscall.NewLazyDLL("gdi32.dll")
-	comctl32 := syscall.NewLazyDLL("comctl32.dll")
-	_ = comctl32.Load()
-	comctl32.NewProc("InitCommonControls").Call()
-
-	type wndClassEx struct {
-		Size, Style         uint32
-		WndProc             uintptr
-		ClsExtra, WndExtra  int32
-		Instance, Icon      uintptr
-		Cursor, Background  uintptr
-		MenuName, ClassName uintptr
-		IconSm              uintptr
-	}
-	type point struct{ X, Y int32 }
-	type msg struct {
-		HWnd, Message, WParam, LParam uintptr
-		Time                          uint32
-		Pt                            point
-		Private                       uint32
-	}
-
-	defWindowProc := user32.NewProc("DefWindowProcW")
-	postQuit := user32.NewProc("PostQuitMessage")
-	destroyWindow := user32.NewProc("DestroyWindow")
-	setText := user32.NewProc("SetWindowTextW")
-	sendMessage := user32.NewProc("SendMessageW")
-	createBrush := gdi32.NewProc("CreateSolidBrush")
-	brandBrush, _, _ := createBrush.Call(0x00EF6F2E)
-	headerBrush, _, _ := createBrush.Call(0x00FCFAF8)
-	whiteBrush, _, _ := createBrush.Call(0x00FFFFFF)
-	setTextColor := gdi32.NewProc("SetTextColor")
-	setBkColor := gdi32.NewProc("SetBkColor")
-	var headerBand, headerTitle, headerSub, accentBar, logoText uintptr
-
-	wndProc := syscall.NewCallback(func(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
-		switch m {
-		case wmCtlColorStatic:
-			if lp == accentBar {
-				setBkColor.Call(wp, 0x00EF6F2E)
-				return brandBrush
-			}
-			if lp == headerBand || lp == headerTitle || lp == logoText {
-				setTextColor.Call(wp, 0x0037291F)
-				setBkColor.Call(wp, 0x00FCFAF8)
-				if lp == logoText {
-					setTextColor.Call(wp, 0x00EF6F2E)
-				}
-				return headerBrush
-			}
-			if lp == headerSub {
-				setTextColor.Call(wp, 0x008B7464)
-				setBkColor.Call(wp, 0x00FCFAF8)
-				return headerBrush
-			}
-			setTextColor.Call(wp, 0x00352A20)
-			setBkColor.Call(wp, 0x00FFFFFF)
-			return whiteBrush
-		case wmUpdateStep:
-			status, _ := getUpdateResult()
-			sendMessage.Call(updateBarHWND, pbmSetPos, wp, 0)
-			setText.Call(updateTextHWND, uintptr(unsafe.Pointer(p16(status))))
-			setText.Call(updatePctHWND, uintptr(unsafe.Pointer(p16(fmt.Sprintf("%d%%", wp)))))
-			return 0
-		case wmUpdateDone:
-			if wp == 1 {
-				sendMessage.Call(updateBarHWND, pbmSetPos, 100, 0)
-				setText.Call(updatePctHWND, uintptr(unsafe.Pointer(p16("100%"))))
-				setText.Call(updateTextHWND, uintptr(unsafe.Pointer(p16("업데이트 적용을 시작합니다. 잠시 후 자동으로 다시 실행됩니다."))))
-			}
-			destroyWindow.Call(hwnd)
-			return 0
-		case wmClose:
-			return 0
-		case wmDestroy:
-			postQuit.Call(0)
-			return 0
-		}
-		result, _, _ := defWindowProc.Call(hwnd, uintptr(m), wp, lp)
-		return result
-	})
-
-	hInstance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
-	className := p16("JTSNUpdateProgressWindow")
-	wc := wndClassEx{Size: uint32(unsafe.Sizeof(wndClassEx{})), WndProc: wndProc, Instance: hInstance, Background: 6, ClassName: uintptr(unsafe.Pointer(className))}
-	user32.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
-
-	create := user32.NewProc("CreateWindowExW")
-	updateHWND, _, _ = create.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(p16("JTSN 업데이트"))), 0x00CA0000,
-		uintptr(0x80000000), uintptr(0x80000000), 640, 330, 0, 0, hInstance, 0)
-	if updateHWND == 0 {
-		return install(r, nil)
-	}
-	rgn, _, _ := gdi32.NewProc("CreateRoundRectRgn").Call(0, 0, 641, 331, 24, 24)
-	user32.NewProc("SetWindowRgn").Call(updateHWND, rgn, 1)
-
-	makeFont := func(height int, weight int) uintptr {
-		font, _, _ := gdi32.NewProc("CreateFontW").Call(^uintptr(height-1), 0, 0, 0, uintptr(weight), 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(p16("Segoe UI"))))
-		return font
-	}
-	bodyFont, titleFont, subFont, percentFont, logoFont := makeFont(17, 400), makeFont(26, 700), makeFont(15, 400), makeFont(18, 700), makeFont(24, 800)
-	add := func(class, text string, style uintptr, x, y, w, h int, font uintptr) uintptr {
-		child, _, _ := create.Call(0, uintptr(unsafe.Pointer(p16(class))), uintptr(unsafe.Pointer(p16(text))), style|0x40000000|0x10000000,
-			uintptr(x), uintptr(y), uintptr(w), uintptr(h), updateHWND, 0, hInstance, 0)
-		sendMessage.Call(child, wmSetFont, font, 1)
-		return child
-	}
-	headerBand = add("STATIC", "", 0, 0, 0, 640, 108, bodyFont)
-	accentBar = add("STATIC", "", 0, 0, 0, 8, 108, bodyFont)
-	logoText = add("STATIC", "JT·SN", 0, 34, 31, 82, 34, logoFont)
-	headerTitle = add("STATIC", "JTSN 업데이트", 0, 126, 24, 450, 36, titleFont)
-	headerSub = add("STATIC", "새 버전을 안전하게 적용하고 있습니다", 0, 127, 66, 450, 24, subFont)
-	add("STATIC", fmt.Sprintf("v%s  →  %s", launcherVersion, r.Tag), 0, 38, 132, 400, 26, bodyFont)
-	updateTextHWND = add("STATIC", "업데이트를 준비하고 있습니다...", 0, 38, 174, 500, 26, subFont)
-	updateBarHWND = add("msctls_progress32", "", 0, 38, 218, 496, 16, bodyFont)
-	updatePctHWND = add("STATIC", "0%", 0x00000002, 544, 212, 48, 28, percentFont)
-	sendMessage.Call(updateBarHWND, pbmSetRange32, 0, 100)
-	sendMessage.Call(updateBarHWND, pbmSetBarColor, 0, 0x00EF6F2E)
-	sendMessage.Call(updateBarHWND, pbmSetBkColor, 0, 0x00EEEAE6)
-	add("STATIC", "창을 닫지 마세요. 완료되면 자동으로 다시 실행됩니다.", 0, 38, 252, 554, 24, subFont)
-
-	postMessage := user32.NewProc("PostMessageW")
-	go func() {
-		err := install(r, func(percent int, status string) {
-			setUpdateResult(status, nil)
-			postMessage.Call(updateHWND, wmUpdateStep, uintptr(percent), 0)
-		})
-		setUpdateResult("", err)
-		if err != nil {
-			postMessage.Call(updateHWND, wmUpdateDone, 0, 0)
-			return
-		}
-		postMessage.Call(updateHWND, wmUpdateDone, 1, 0)
-	}()
-
-	user32.NewProc("ShowWindow").Call(updateHWND, 5)
-	user32.NewProc("UpdateWindow").Call(updateHWND)
-	var m msg
-	getMessage := user32.NewProc("GetMessageW")
-	translate := user32.NewProc("TranslateMessage")
-	dispatch := user32.NewProc("DispatchMessageW")
-	for {
-		result, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(result) <= 0 {
-			break
-		}
-		translate.Call(uintptr(unsafe.Pointer(&m)))
-		dispatch.Call(uintptr(unsafe.Pointer(&m)))
-	}
-	_, err := getUpdateResult()
-	return err
 }
 
 func copyFileProgress(src, dst string, progress func(int)) error {
@@ -1213,4 +770,3 @@ func launchCore() {
 		message("JTSN을 시작하지 못했습니다.\n\n"+err.Error(), 0x10)
 	}
 }
-

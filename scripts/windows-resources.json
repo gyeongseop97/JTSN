@@ -1,0 +1,22 @@
+{
+  "generator": "github.com/akavel/rsrc@v0.10.2",
+  "architecture": "amd64",
+  "resources": [
+    {
+      "manifest": "app/app.manifest",
+      "manifestSha256": "e674cba26ad04afa45814110415541cb61a15bcf14045699b163ffd007ea7239",
+      "icon": "app/jtsn.ico",
+      "iconSha256": "f43935f1a7059279815234460e970aac194e9790bbd9110d5e0f6f5dbee2388a",
+      "resource": "app/rsrc_windows_amd64.syso",
+      "resourceSha256": "553826b51f7694efacd26585e1db911ef328217560a58ed7cb444c996f3d48f2"
+    },
+    {
+      "manifest": "installer/app.manifest",
+      "manifestSha256": "b8a98a459d4dd2c9486cb84949a9fdec06f3b3654c49d4c8a0752a9735845c40",
+      "icon": "installer/assets/JTSN.ico",
+      "iconSha256": "f43935f1a7059279815234460e970aac194e9790bbd9110d5e0f6f5dbee2388a",
+      "resource": "installer/rsrc_windows_amd64.syso",
+      "resourceSha256": "7f7a9a3739fe923e8e406c2279d86c0502cb2b7430a10243460711801b3dd5b6"
+    }
+  ]
+}

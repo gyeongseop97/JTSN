@@ -10,6 +10,7 @@ Set-StrictMode -Version Latest
 $repo = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo "outputs" }
 $out = [IO.Path]::GetFullPath($OutputDirectory)
+& (Join-Path $PSScriptRoot 'verify-windows-resources.ps1') -SourceRoot $repo
 $appSource = Get-Content -LiteralPath (Join-Path $repo "app/main.go") -Raw
 $installerSource = Get-Content -LiteralPath (Join-Path $repo "installer/main.go") -Raw
 $appMatch = [regex]::Match($appSource, 'const appVersion = "([0-9]+\.[0-9]+(?:\.[0-9]+)?)"')
@@ -47,7 +48,7 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 try {
     # Build an isolated snapshot; tracked legacy core executables are never deleted.
-    foreach ($item in @('app', 'scripts', '.github', 'README.md', 'RELEASE_POLICY.md', '.gitignore', '.gitattributes')) {
+    foreach ($item in @('app', 'scripts', '.github', 'README.md', ('RELEASE_NOTES_v' + $Version + '.md'), 'RELEASE_POLICY.md', '.gitignore', '.gitattributes')) {
         $source = Join-Path $repo $item
         if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $stage -Recurse -Force }
     }

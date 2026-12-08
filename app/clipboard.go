@@ -490,6 +490,15 @@ func refreshClipboardList() {
 	if clipList == 0 {
 		return
 	}
+	// Retain identity, not row numbers: filtering/incoming records can reorder rows.
+	selectedID, topID := "", ""
+	if index := selectedClipboardIndex(); index >= 0 && index < len(clipFiltered) {
+		selectedID = clipFiltered[index].ID
+	}
+	topIndex, _, _ := procSendMessageW.Call(uintptr(clipList), 0x1027, 0, 0) // LVM_GETTOPINDEX
+	if int(topIndex) < len(clipFiltered) {
+		topID = clipFiltered[topIndex].ID
+	}
 	q := strings.ToLower(strings.TrimSpace(getText(clipSearch)))
 	clipMu.Lock()
 	src := append([]clipboardRecord(nil), clipRecords...)
@@ -509,7 +518,7 @@ func refreshClipboardList() {
 		filtered = append(filtered, r)
 	}
 	clipFiltered = filtered
-	newImages, _, _ := procImageListCreateClip.Call(48, 48, 0x20|0x01, uintptr(max(1, len(filtered))), 8)
+	newImages, _, _ := procImageListCreateClip.Call(uintptr(uiScale(48, uiWindowDPI(clipList))), uintptr(uiScale(48, uiWindowDPI(clipList))), 0x20|0x01, uintptr(max(1, len(filtered))), 8)
 	oldImages := clipImageList
 	clipImageList = newImages
 	procSendMessageW.Call(uintptr(clipList), LVM_SETIMAGELIST_CLIP, LVSIL_SMALL_CLIP, newImages)
@@ -543,6 +552,20 @@ func refreshClipboardList() {
 			preview := clipboardPreview(r)
 			it := LVITEMW{Mask: LVIF_IMAGE_CLIP | LVIF_TEXT, IItem: int32(i), ISubItem: 1, IImage: int32(imageIndex), PszText: p16(preview)}
 			procSendMessageW.Call(uintptr(clipList), LVM_SETITEMW_CLIP, 0, uintptr(unsafe.Pointer(&it)))
+		}
+	}
+	for index, record := range filtered {
+		if record.ID == selectedID && selectedID != "" {
+			selected := LVITEMW{StateMask: 3, State: 3, IItem: int32(index)}
+			procSendMessageW.Call(uintptr(clipList), LVM_SETITEMSTATE, uintptr(index), uintptr(unsafe.Pointer(&selected)))
+		}
+		if record.ID == topID && topID != "" {
+			currentTop, _, _ := procSendMessageW.Call(uintptr(clipList), 0x1027, 0, 0)
+			var itemRect RECT
+			if ok, _, _ := procSendMessageW.Call(uintptr(clipList), 0x100e, currentTop, uintptr(unsafe.Pointer(&itemRect))); ok != 0 {
+				dy := (index - int(currentTop)) * int(itemRect.Bottom-itemRect.Top)
+				procSendMessageW.Call(uintptr(clipList), 0x1014, 0, uintptr(dy)) // LVM_SCROLL
+			}
 		}
 	}
 	procSendMessageW.Call(uintptr(clipList), WM_SETREDRAW, 1, 0)
@@ -620,22 +643,25 @@ func clipboardThumbnail(r clipboardRecord) uintptr {
 	}
 	defer procDeleteDC.Call(srcDC)
 	defer procDeleteDC.Call(dstDC)
-	dst, _, _ := procCreateCompatibleBitmap.Call(hdc, 48, 48)
+	tileSize := uiScale(48, uiWindowDPI(clipList))
+	dst, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(tileSize), uintptr(tileSize))
 	if dst == 0 {
 		return 0
 	}
 	oldSrc, _, _ := procSelectObject.Call(srcDC, src)
 	oldDst, _, _ := procSelectObject.Call(dstDC, dst)
 	// Preserve aspect ratio and center the thumbnail on a white 48px tile.
-	rc := RECT{0, 0, 48, 48}
+	rc := RECT{0, 0, int32(tileSize), int32(tileSize)}
 	procFillRect.Call(dstDC, uintptr(unsafe.Pointer(&rc)), uintptr(brushPanel))
-	tw, th := 48, 48
+	tw, th := tileSize, tileSize
 	if r.Width > r.Height {
-		th = max(1, 48*r.Height/r.Width)
+		th = max(1, tileSize*r.Height/r.Width)
 	} else {
-		tw = max(1, 48*r.Width/r.Height)
+		tw = max(1, tileSize*r.Width/r.Height)
 	}
-	procStretchBlt.Call(dstDC, uintptr((48-tw)/2), uintptr((48-th)/2), uintptr(tw), uintptr(th), srcDC, 0, 0, uintptr(r.Width), uintptr(r.Height), SRCCOPY)
+	procSetStretchBltMode.Call(dstDC, 4) // HALFTONE: avoid jagged reduced image previews.
+	gdi32.NewProc("SetBrushOrgEx").Call(dstDC, 0, 0, 0)
+	procStretchBlt.Call(dstDC, uintptr((tileSize-tw)/2), uintptr((tileSize-th)/2), uintptr(tw), uintptr(th), srcDC, 0, 0, uintptr(r.Width), uintptr(r.Height), SRCCOPY)
 	procSelectObject.Call(srcDC, oldSrc)
 	procSelectObject.Call(dstDC, oldDst)
 	return dst
@@ -753,7 +779,7 @@ func clipboardHandleNotify(lParam uintptr) bool {
 				}
 				procSetBkMode.Call(uintptr(cd.Nmcd.Hdc), TRANSPARENT)
 				procSetTextColor.Call(uintptr(cd.Nmcd.Hdc), rgb(15, 23, 42))
-				old, _, _ := procSelectObject.Call(uintptr(cd.Nmcd.Hdc), uintptr(fontButton))
+				old, _, _ := procSelectObject.Call(uintptr(cd.Nmcd.Hdc), uintptr(uiFontForWindow(clipList, fontButton)))
 				rc := cd.Nmcd.Rc
 				procDrawTextW.Call(uintptr(cd.Nmcd.Hdc), uintptr(unsafe.Pointer(p16(star))), 1, uintptr(unsafe.Pointer(&rc)), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
 				procSelectObject.Call(uintptr(cd.Nmcd.Hdc), old)

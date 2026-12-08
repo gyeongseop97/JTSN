@@ -97,10 +97,8 @@ func handleInlineFavoriteCardMouse(hwnd syscall.Handle, msg uint32, lParam uintp
 		}
 		procReleaseCapture.Call()
 		inlineDragCard = 0
-		var local RECT
-		procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&local)))
-		x := int32(int16(lParam & 0xffff))
-		y := int32(int16((lParam >> 16) & 0xffff))
+		local := uiClientRect(hwnd)
+		x, y := uiMousePoint(hwnd, lParam)
 		if x >= local.Right-44 && y <= 44 {
 			removeInlineFavorite(inlineFavoriteCards[hwnd])
 			return true
@@ -179,19 +177,6 @@ func drawInlineFavoriteAction(dis *DRAWITEMSTRUCT, kind int) {
 	if hovered {
 		red = 185
 	}
-	b := solidBrush(red, 38, 38)
-	oldB, _, _ := procSelectObject.Call(uintptr(dis.HDC), uintptr(b))
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, rgb(red, 38, 38))
-	oldP, _, _ := procSelectObject.Call(uintptr(dis.HDC), pen)
-	procEllipse.Call(uintptr(dis.HDC), uintptr(cx-10), uintptr(cy-10), uintptr(cx+10), uintptr(cy+10))
-	procSelectObject.Call(uintptr(dis.HDC), oldB)
-	procSelectObject.Call(uintptr(dis.HDC), oldP)
-	procDeleteObject.Call(uintptr(b))
-	procDeleteObject.Call(pen)
-	whitePen, _, _ := procCreatePen.Call(PS_SOLID, 2, rgb(255, 255, 255))
-	op, _, _ := procSelectObject.Call(uintptr(dis.HDC), whitePen)
-	procMoveToEx.Call(uintptr(dis.HDC), uintptr(cx-5), uintptr(cy), 0)
-	procLineTo.Call(uintptr(dis.HDC), uintptr(cx+6), uintptr(cy))
-	procSelectObject.Call(uintptr(dis.HDC), op)
-	procDeleteObject.Call(whitePen)
+	drawSmoothEllipse(dis.HDC, RECT{cx - 10, cy - 10, cx + 10, cy + 10}, rgb(red, 38, 38), uiNoColor, 0)
+	drawSmoothLine(dis.HDC, float32(cx-5), float32(cy), float32(cx+5), float32(cy), rgb(255, 255, 255), 2)
 }

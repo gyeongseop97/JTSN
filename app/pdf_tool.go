@@ -134,7 +134,7 @@ func renderPDF() {
 	pdfModeSplitBtn = panelButton("PDF 분할", 168, 112, 116, 38, ID_PDF_MODE_SPLIT, pdfModeButtonKind(PDF_MODE_SPLIT))
 	pdfModeExtractBtn = panelButton("페이지 추출", 292, 112, 132, 38, ID_PDF_MODE_EXTRACT, pdfModeButtonKind(PDF_MODE_EXTRACT))
 	panelButton("+ PDF 추가", 786, 112, 104, 38, ID_BTN_ADD, BTN_PRIMARY)
-	panelButton("목록 비우기", 900, 112, 92, 38, ID_BTN_CLEAR, BTN_SECONDARY)
+	panelButton("비우기", 900, 112, 92, 38, ID_BTN_CLEAR, BTN_SECONDARY)
 
 	switch pdfMode {
 	case PDF_MODE_MERGE:
@@ -828,7 +828,7 @@ func pdfWindowMessage(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) (
 	return false, 0
 }
 
-func pdfXY(l uintptr) (int, int) { return int(int16(l & 0xffff)), int(int16((l >> 16) & 0xffff)) }
+func pdfXY(l uintptr) (int, int) { x, y := uiContentMousePoint(mainHWND, l); return int(x), int(y) }
 func pdfMergeIndexAt(x, y int) int {
 	if x < 54 || x > 964 || y < 212 || y > 588 {
 		return -1
@@ -980,7 +980,8 @@ func pdfPaintExtract(hdc syscall.Handle) {
 		th := pdfThumbs[p]
 		pdfThumbMu.Unlock()
 		if th != nil && len(th.Pixels) > 0 {
-			dx := x + (168-th.Width)/2
+			displayW, _ := pdfThumbDisplaySize(th)
+			dx := x + (168-displayW)/2
 			dy := y + 8
 			pdfDrawThumb(hdc, th, dx, dy)
 		} else {
@@ -1000,15 +1001,7 @@ func pdfPaintExtract(hdc syscall.Handle) {
 }
 
 func pdfDrawPanel(hdc syscall.Handle, x, y, w, h int, bg, border uintptr, radius int) {
-	br := solidBrush(byte(bg&0xff), byte((bg>>8)&0xff), byte((bg>>16)&0xff))
-	pen, _, _ := procCreatePen.Call(PS_SOLID, 1, border)
-	ob, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(br))
-	op, _, _ := procSelectObject.Call(uintptr(hdc), pen)
-	procRoundRect.Call(uintptr(hdc), uintptr(x), uintptr(y), uintptr(x+w), uintptr(y+h), uintptr(radius), uintptr(radius))
-	procSelectObject.Call(uintptr(hdc), ob)
-	procSelectObject.Call(uintptr(hdc), op)
-	procDeleteObject.Call(uintptr(br))
-	procDeleteObject.Call(pen)
+	drawSoftCard(hdc, RECT{int32(x), int32(y), int32(x + w), int32(y + h)}, radius, border, bg)
 }
 func pdfDrawText(hdc syscall.Handle, text string, rc RECT, color uintptr, font syscall.Handle, flags uintptr) {
 	old, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(font))
@@ -1026,7 +1019,11 @@ func pdfDrawThumb(hdc syscall.Handle, t *pdfThumb, x, y int) {
 		return
 	}
 	bmi := BITMAPINFO{BmiHeader: BITMAPINFOHEADER{BiSize: uint32(unsafe.Sizeof(BITMAPINFOHEADER{})), BiWidth: int32(t.Width), BiHeight: -int32(t.Height), BiPlanes: 1, BiBitCount: 32, BiCompression: BI_RGB}}
-	procStretchDIBits.Call(uintptr(hdc), uintptr(x), uintptr(y), uintptr(t.Width), uintptr(t.Height), 0, 0, uintptr(t.Width), uintptr(t.Height), uintptr(unsafe.Pointer(&t.Pixels[0])), uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, SRCCOPY)
+	displayW, displayH := pdfThumbDisplaySize(t)
+	oldMode, _, _ := procSetStretchBltMode.Call(uintptr(hdc), 4) // HALFTONE
+	defer procSetStretchBltMode.Call(uintptr(hdc), oldMode)
+	gdi32.NewProc("SetBrushOrgEx").Call(uintptr(hdc), 0, 0, 0)
+	procStretchDIBits.Call(uintptr(hdc), uintptr(x), uintptr(y), uintptr(displayW), uintptr(displayH), 0, 0, uintptr(t.Width), uintptr(t.Height), uintptr(unsafe.Pointer(&t.Pixels[0])), uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, SRCCOPY)
 }
 
 const pdfiumURL = "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/7999/pdfium-win-x64.tgz"
@@ -1231,7 +1228,8 @@ func (a *pdfiumFns) renderPage(doc uintptr, index int) (*pdfThumb, error) {
 	if ok == 0 || sz.Width <= 0 || sz.Height <= 0 {
 		return nil, fmt.Errorf("페이지 크기 확인 실패")
 	}
-	maxW, maxH := 128.0, 116.0
+	// Render once at 3x so 100–300% displays receive real page detail.
+	maxW, maxH := 384.0, 348.0
 	scale := maxW / float64(sz.Width)
 	if float64(sz.Height)*scale > maxH {
 		scale = maxH / float64(sz.Height)
@@ -1266,4 +1264,17 @@ func (a *pdfiumFns) renderPage(doc uintptr, index int) (*pdfThumb, error) {
 	src := unsafe.Slice((*byte)(winPtr(buf)), stride*h)
 	copy(pixels, src)
 	return &pdfThumb{Page: index + 1, Width: w, Height: h, Stride: stride, Pixels: pixels}, nil
+}
+
+// pdfThumbDisplaySize keeps layout in logical pixels, independent of render resolution.
+func pdfThumbDisplaySize(t *pdfThumb) (int, int) {
+	if t == nil || t.Width <= 0 || t.Height <= 0 {
+		return 0, 0
+	}
+	w, h := 128, max(1, t.Height*128/t.Width)
+	if h > 116 {
+		h = 116
+		w = max(1, t.Width*116/t.Height)
+	}
+	return w, h
 }

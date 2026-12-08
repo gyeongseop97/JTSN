@@ -94,8 +94,9 @@ func openFavoritesEditor() {
 	var owner RECT
 	procGetWindowRect.Call(uintptr(mainHWND), uintptr(unsafe.Pointer(&owner)))
 	w, h := int32(500), int32(570)
+	physicalW, physicalH := int32(uiScale(int(w), uiWindowDPI(mainHWND))), int32(uiScale(int(h), uiWindowDPI(mainHWND)))
 	favoritesHWND = createWindow(0, "JTSNFavoritesEditor", "즐겨찾기 편집", WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN,
-		int(owner.Left+(owner.Right-owner.Left-w)/2), int(owner.Top+(owner.Bottom-owner.Top-h)/2), int(w), int(h), mainHWND, 0)
+		int(owner.Left+(owner.Right-owner.Left-physicalW)/2), int(owner.Top+(owner.Bottom-owner.Top-physicalH)/2), int(w), int(h), mainHWND, 0)
 	procSetForegroundWindow.Call(uintptr(favoritesHWND))
 }
 
@@ -131,6 +132,8 @@ func selectedFavoriteEditorIndex() int {
 func favoritesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case WM_CREATE:
+		uiInitCreatingWindow(hwnd)
+		uiEnableScrollWindow(hwnd, 0)
 		favoritesList = createWindow(0, "SysListView32", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS|LVS_NOCOLUMNHEADER, 28, 76, 330, 420, hwnd, ID_FAVORITES_LIST)
 		sendFont(favoritesList, fontNormal)
 		procSendMessageW.Call(uintptr(favoritesList), LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_CHECKBOXES)
@@ -145,15 +148,19 @@ func favoritesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) u
 		createOwnerButton(hwnd, "저장", 374, 410, 96, 42, ID_FAVORITES_SAVE, BTN_PRIMARY)
 		createOwnerButton(hwnd, "취소", 374, 462, 96, 34, ID_FAVORITES_CANCEL, BTN_LAUNCH_GHOST)
 		return 0
+	case WM_DPICHANGED:
+		uiHandleDPIChange(hwnd, wParam, lParam)
+		return 0
 	case WM_PAINT:
 		var ps PAINTSTRUCT
 		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		if hdc != 0 {
-			var rc RECT
-			procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+			restore := uiBeginContentPaint(syscall.Handle(hdc), hwnd)
+			rc := uiContentRect(hwnd)
 			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), uintptr(brushPanel))
 			drawSettingsText(syscall.Handle(hdc), "즐겨찾기 편집", RECT{28, 18, 300, 52}, fontLauncherSection, rgb(17, 24, 39))
 			drawSettingsText(syscall.Handle(hdc), "체크로 추가·제거하고 선택한 항목의 순서를 바꾸세요.", RECT{28, 48, 460, 72}, fontSmall, rgb(100, 116, 139))
+			restore()
 			procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		}
 		return 0

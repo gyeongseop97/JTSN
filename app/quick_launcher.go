@@ -144,37 +144,17 @@ func saveQuickFavorites(ids []int) {
 }
 
 func quickApplyDonutRegion(hwnd syscall.Handle) {
-	center := quickOuterDiameter / 2
-	outerLeft := center - quickOuterRadius
-	outerTop := center - quickOuterRadius
-	outerRight := center + quickOuterRadius + 1
-	outerBottom := center + quickOuterRadius + 1
-	outer, _, _ := procQuickCreateEllipticRgn.Call(uintptr(outerLeft), uintptr(outerTop), uintptr(outerRight), uintptr(outerBottom))
-	innerLeft := center - quickInnerRadius
-	innerTop := center - quickInnerRadius
-	innerRight := center + quickInnerRadius + 1
-	innerBottom := center + quickInnerRadius + 1
-	inner, _, _ := procQuickCreateEllipticRgn.Call(uintptr(innerLeft), uintptr(innerTop), uintptr(innerRight), uintptr(innerBottom))
-	if outer == 0 || inner == 0 {
-		if outer != 0 {
-			procDeleteObject.Call(outer)
-		}
-		if inner != 0 {
-			procDeleteObject.Call(inner)
-		}
-		return
-	}
-	procQuickCombineRgn.Call(outer, outer, inner, quickRGNDiff)
-	procDeleteObject.Call(inner)
-	procSetWindowRgn.Call(uintptr(hwnd), outer, 1)
+	// Layered alpha replaces the jagged binary ring region.
+	presentQuickLauncher(hwnd)
 }
 
 func showQuickLauncher() {
 	quickMenuTools = loadQuickFavorites()
 	x, y := quickLauncherPosition()
 	if quickHWND != 0 {
-		procSetWindowPos.Call(uintptr(quickHWND), 0, uintptr(x), uintptr(y), quickOuterDiameter, quickOuterDiameter, SWP_NOZORDER)
+		procSetWindowPos.Call(uintptr(quickHWND), 0, uintptr(x), uintptr(y), uintptr(uiScale(quickOuterDiameter, uiDPIForPoint(x, y))), uintptr(uiScale(quickOuterDiameter, uiDPIForPoint(x, y))), SWP_NOZORDER)
 		quickHover = -1
+		presentQuickLauncher(quickHWND)
 		procInvalidateRect.Call(uintptr(quickHWND), 0, 0)
 		procShowWindow.Call(uintptr(quickHWND), SW_SHOW)
 		procSetForegroundWindow.Call(uintptr(quickHWND))
@@ -186,7 +166,7 @@ func showQuickLauncher() {
 	}
 
 	quickHover = -1
-	quickHWND = createWindow(quickWSExTopmost|quickWSExToolWindow, quickClassName, "JTSN 퀵런처", WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN, x, y, quickOuterDiameter, quickOuterDiameter, 0, 0)
+	quickHWND = createWindow(quickWSExTopmost|quickWSExToolWindow|0x00080000, quickClassName, "JTSN 퀵런처", WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN, x, y, quickOuterDiameter, quickOuterDiameter, 0, 0)
 	if quickHWND == 0 {
 		showLauncherFromTray()
 		return
@@ -206,7 +186,7 @@ func quickLauncherPosition() (int, int) {
 	mi := MONITORINFO{CbSize: uint32(unsafe.Sizeof(MONITORINFO{}))}
 	if monitor != 0 {
 		if ok, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi))); ok != 0 {
-			return quickPositionInWorkArea(int(pt.X), int(pt.Y), mi.RcWork)
+			return quickPositionInWorkAreaDPI(int(pt.X), int(pt.Y), mi.RcWork, uiDPIForPoint(int(pt.X), int(pt.Y)))
 		}
 	}
 	sw, _, _ := procQuickGetSystemMetrics.Call(0)
@@ -215,8 +195,12 @@ func quickLauncherPosition() (int, int) {
 }
 
 func quickPositionInWorkArea(cursorX, cursorY int, work RECT) (int, int) {
-	x := max(int(work.Left), min(cursorX-quickOuterDiameter/2, int(work.Right)-quickOuterDiameter))
-	y := max(int(work.Top), min(cursorY-quickOuterDiameter/2, int(work.Bottom)-quickOuterDiameter))
+	return quickPositionInWorkAreaDPI(cursorX, cursorY, work, 96)
+}
+func quickPositionInWorkAreaDPI(cursorX, cursorY int, work RECT, dpi uint32) (int, int) {
+	size := uiScale(quickOuterDiameter, dpi)
+	x := max(int(work.Left), min(cursorX-size/2, int(work.Right)-size))
+	y := max(int(work.Top), min(cursorY-size/2, int(work.Bottom)-size))
 	return x, y
 }
 
@@ -314,16 +298,17 @@ func quickDrawCenteredText(hdc syscall.Handle, text string, cx, cy, w, h int32, 
 
 func paintQuickLauncher(hwnd syscall.Handle) {
 	var ps PAINTSTRUCT
-	hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
-	if hdc == 0 {
-		return
+	dc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+	if dc != 0 {
+		procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 	}
-	defer procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+	presentQuickLauncher(hwnd)
+}
 
-	var client RECT
-	procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&client)))
+func drawQuickLauncherContent(hdc syscall.Handle) {
+	client := RECT{0, 0, quickOuterDiameter, quickOuterDiameter}
 	base := solidBrush(250, 252, 255)
-	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), uintptr(base))
+	procFillRect.Call(uintptr(hdc), uintptr(unsafe.Pointer(&client)), uintptr(base))
 	procDeleteObject.Call(uintptr(base))
 
 	cx := float64(quickOuterDiameter) / 2
@@ -343,22 +328,15 @@ func paintQuickLauncher(hwnd syscall.Handle) {
 			continue
 		}
 
-		fill := solidBrush(250, 252, 255)
+		fill := rgb(250, 252, 255)
 		textColor := rgb(51, 65, 85)
 		lineColor := rgb(226, 232, 240)
 		if i == quickHover {
-			fill = solidBrush(232, 240, 254)
+			fill = rgb(232, 240, 254)
 			textColor = rgb(30, 64, 175)
 			lineColor = rgb(191, 219, 254)
 		}
-		pen, _, _ := procCreatePen.Call(PS_SOLID, 1, lineColor)
-		oldBrush, _, _ := procSelectObject.Call(uintptr(hdc), uintptr(fill))
-		oldPen, _, _ := procSelectObject.Call(uintptr(hdc), pen)
-		procQuickPolygon.Call(uintptr(hdc), uintptr(unsafe.Pointer(&pts[0])), uintptr(len(pts)))
-		procSelectObject.Call(uintptr(hdc), oldPen)
-		procSelectObject.Call(uintptr(hdc), oldBrush)
-		procDeleteObject.Call(pen)
-		procDeleteObject.Call(uintptr(fill))
+		drawSmoothPolygon(hdc, pts, fill, lineColor, 1)
 
 		mid := float64(i) * span
 		r := (mid - 90) * math.Pi / 180
@@ -373,9 +351,17 @@ func paintQuickLauncher(hwnd syscall.Handle) {
 }
 func quickLauncherWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case WM_CREATE:
+		uiInitCreatingWindow(hwnd)
+		return 0
+	case WM_DPICHANGED:
+		uiHandleDPIChange(hwnd, wParam, lParam)
+		presentQuickLauncher(hwnd)
+		return 0
 	case quickWMMouseMove:
-		x := int32(int16(lParam & 0xffff))
-		y := int32(int16((lParam >> 16) & 0xffff))
+		tracking := TRACKMOUSEEVENT{CbSize: uint32(unsafe.Sizeof(TRACKMOUSEEVENT{})), DwFlags: TME_LEAVE, HwndTrack: hwnd}
+		procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tracking)))
+		x, y := uiMousePoint(hwnd, lParam)
 		next := quickSegmentAt(x, y)
 		if next != quickHover {
 			quickHover = next
@@ -383,8 +369,7 @@ func quickLauncherWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintpt
 		}
 		return 0
 	case quickWMLButtonUp:
-		x := int32(int16(lParam & 0xffff))
-		y := int32(int16((lParam >> 16) & 0xffff))
+		x, y := uiMousePoint(hwnd, lParam)
 		quickExecuteSegment(quickSegmentAt(x, y))
 		return 0
 	case WM_KEYDOWN:
@@ -493,16 +478,14 @@ func openQuickFavoritesSettings() {
 	var wr RECT
 	procGetWindowRect.Call(uintptr(owner), uintptr(unsafe.Pointer(&wr)))
 	w, h := int32(620), int32(530)
-	x := wr.Left + (wr.Right-wr.Left-w)/2
-	y := wr.Top + (wr.Bottom-wr.Top-h)/2
+	dpi := uiWindowDPI(owner)
+	x := wr.Left + (wr.Right-wr.Left-int32(uiScale(int(w), dpi)))/2
+	y := wr.Top + (wr.Bottom-wr.Top-int32(uiScale(int(h), dpi)))/2
 	quickFavoritesHWND = createWindow(quickWSExToolWindow, quickFavoritesClassName, "퀵런처 즐겨찾기 설정", WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN, int(x), int(y), int(w), int(h), owner, 0)
 	if quickFavoritesHWND == 0 {
 		return
 	}
-	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(w+1), uintptr(h+1), 20, 20)
-	if rgn != 0 {
-		procSetWindowRgn.Call(uintptr(quickFavoritesHWND), rgn, 1)
-	}
+
 	enableNativeWindowShadow(quickFavoritesHWND)
 	procShowWindow.Call(uintptr(quickFavoritesHWND), SW_SHOW)
 	procSetForegroundWindow.Call(uintptr(quickFavoritesHWND))
@@ -513,7 +496,6 @@ func clearQuickFavoriteSettingsControls() {
 		delete(buttonKinds, h)
 		delete(buttonIDs, h)
 		delete(hoveredButtons, h)
-		delete(buttonOldProcs, h)
 		procDestroyWindow.Call(uintptr(h))
 	}
 	quickFavoriteControls = nil
@@ -523,6 +505,8 @@ func clearQuickFavoriteSettingsControls() {
 func quickFavoritesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case WM_CREATE:
+		uiInitCreatingWindow(hwnd)
+		uiEnableScrollWindow(hwnd, 0)
 		title := createWindow(WS_EX_TRANSPARENT, "STATIC", "퀵런처 즐겨찾기", WS_CHILD|WS_VISIBLE, 28, 20, 380, 34, hwnd, 0)
 		sendFont(title, fontLauncherTitle)
 		desc := createWindow(WS_EX_TRANSPARENT, "STATIC", "최대 8개 · 선택 순서대로 12시 방향부터 시계방향 배치", WS_CHILD|WS_VISIBLE, 30, 55, 520, 24, hwnd, 0)
@@ -546,18 +530,22 @@ func quickFavoritesWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintp
 		var wr RECT
 		procGetWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&wr)))
 		y := int32(int16((lParam >> 16) & 0xffff))
-		if y-wr.Top < 56 {
+		if y-wr.Top < int32(uiScale(56, uiWindowDPI(hwnd))) {
 			return HTCAPTION
 		}
 		return HTCLIENT
+	case WM_DPICHANGED:
+		uiHandleDPIChange(hwnd, wParam, lParam)
+		return 0
 	case WM_PAINT:
 		var ps PAINTSTRUCT
 		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		if hdc != 0 {
-			var rc RECT
-			procGetClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)))
+			restore := uiBeginContentPaint(syscall.Handle(hdc), hwnd)
+			rc := uiContentRect(hwnd)
 			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), uintptr(brushPanel))
 			drawSoftCard(syscall.Handle(hdc), RECT{0, 0, rc.Right, rc.Bottom}, 18, rgb(203, 213, 225), rgb(255, 255, 255))
+			restore()
 			procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		}
 		return 0

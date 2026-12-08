@@ -72,7 +72,7 @@ func renderBundle() {
 	panelSmall("생성 위치", 44, 578, 100, 22, true)
 	bundleLocationEdit = panelEdit("", 44, 602, 700, 36, false, false, ID_EDIT_B)
 	panelButton("위치 선택", 754, 602, 106, 36, ID_BUNDLE_PICK_DEST, BTN_SECONDARY)
-	panelButton("새 폴더로 묶기", 870, 534, 106, 104, ID_BUNDLE_RUN, BTN_PRIMARY)
+	panelButton("파일 묶기", 870, 534, 106, 104, ID_BUNDLE_RUN, BTN_PRIMARY)
 	panelButton("생성 폴더 열기", 44, 650, 132, 34, ID_BUNDLE_OPEN, BTN_SECONDARY)
 	panelButton("경로 복사", 186, 650, 100, 34, ID_BUNDLE_COPY_PATH, BTN_SECONDARY)
 	panelButton("탐색기 우클릭 메뉴 등록", 296, 650, 190, 34, ID_BUNDLE_REGISTER_MENU, BTN_SECONDARY)

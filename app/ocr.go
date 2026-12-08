@@ -96,7 +96,8 @@ func renderOCR() {
 
 	panelLabel("캡처 / 이미지", 44, 188, 180, 28, false)
 	panelSmall("화면 영역을 선택하거나 PNG·JPG·BMP·WEBP 이미지를 끌어다 놓으세요.", 44, 220, 500, 46, true)
-	ocrPreviewHWND = createWindow(0, "STATIC", "", WS_CHILD|WS_VISIBLE|SS_BITMAP, 44, 278, 400, 200, mainHWND, 0)
+	ocrPreviewHWND = createWindow(0, "STATIC", "", WS_CHILD|WS_VISIBLE, 44, 278, 400, 200, mainHWND, 0)
+	procUISetWindowSubclass.Call(uintptr(ocrPreviewHWND), syscall.NewCallback(ocrPreviewWndProc), 0x4f435250, 0)
 	dynamicControls = append(dynamicControls, ocrPreviewHWND)
 	editD = panelSmall("선택된 이미지가 없습니다.", 44, 486, 500, 28, true)
 	panelSmall("클립보드 저장", 44, 526, 110, 22, true)
@@ -286,7 +287,7 @@ func startOCRWorker(mode, source string) {
 		}
 		var preview syscall.Handle
 		if errText == "" {
-			h, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(p16(previewPath))), IMAGE_BITMAP, 400, 200, LR_LOADFROMFILE|LR_CREATEDIBSECTION)
+			h, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(p16(previewPath))), IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE|LR_CREATEDIBSECTION)
 			preview = syscall.Handle(h)
 		}
 		if numbersOnly {
@@ -337,7 +338,7 @@ func handleOCRDone() {
 	setText(editMain, text)
 	setText(editD, "원본 캡처/이미지 미리보기")
 	// Replace the control image before releasing the old GDI bitmap.
-	procSendMessageW.Call(uintptr(ocrPreviewHWND), STM_SETIMAGE, IMAGE_BITMAP, uintptr(preview))
+	procInvalidateRect.Call(uintptr(ocrPreviewHWND), 0, 0)
 	if ocrPreview != 0 {
 		procDeleteObject.Call(uintptr(ocrPreview))
 	}
@@ -387,11 +388,13 @@ if($Mode -eq 'screen') {
   $g.Dispose();$bmp.Save($ImagePath,[Drawing.Imaging.ImageFormat]::Bmp);$bmp.Dispose()
 }
 $source=[Drawing.Image]::FromFile($ImagePath)
-$preview=New-Object Drawing.Bitmap(400,200)
+$preview=New-Object Drawing.Bitmap(1200,600)
 $pg=[Drawing.Graphics]::FromImage($preview);$pg.Clear([Drawing.Color]::White)
-$scale=[Math]::Min(400.0/$source.Width,200.0/$source.Height)
+$pg.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$pg.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+$scale=[Math]::Min(1200.0/$source.Width,600.0/$source.Height)
 $dw=[int]($source.Width*$scale);$dh=[int]($source.Height*$scale)
-$pg.DrawImage($source,[int]((400-$dw)/2),[int]((200-$dh)/2),$dw,$dh)
+$pg.DrawImage($source,[int]((1200-$dw)/2),[int]((600-$dh)/2),$dw,$dh)
 $pg.Dispose();$preview.Save($PreviewPath,[Drawing.Imaging.ImageFormat]::Bmp);$preview.Dispose()
 # Enlarge small screen text before local Tesseract recognition.
 $ocrScale=[Math]::Min(4.0,[Math]::Max(1.0,1800.0/$source.Width))
@@ -409,3 +412,58 @@ $og.Dispose();$source.Dispose()
 $ocrPath=$OutputPath+'.ocr.bmp'
 $ocrBitmap.Save($ocrPath,[Drawing.Imaging.ImageFormat]::Bmp);$ocrBitmap.Dispose()
 `
+
+// The preview retains its layout dimensions at every monitor DPI. SS_BITMAP
+// resized the native STATIC to the bitmap's pixel size and could cover controls.
+func ocrPreviewWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam, id, ref uintptr) uintptr {
+	switch msg {
+	case WM_ERASEBKGND:
+		return 1
+	case WM_PAINT:
+		var ps PAINTSTRUCT
+		dc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+		if dc != 0 {
+			ocrPaintPreview(syscall.Handle(dc), hwnd)
+			procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+		}
+		return 0
+	case 0x0318: // WM_PRINTCLIENT: same renderer for diagnostics.
+		ocrPaintPreview(syscall.Handle(wParam), hwnd)
+		return 0
+	}
+	result, _, _ := procUIDefSubclassProc.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
+	return result
+}
+func ocrPaintPreview(hdc, hwnd syscall.Handle) {
+	restore := uiBeginPaintScale(hdc, hwnd)
+	defer restore()
+	rect := uiClientRect(hwnd)
+	uiFill(hdc, rect, uiSurfaceColor)
+	if ocrPreview == 0 {
+		return
+	}
+	type bitmapInfo struct {
+		Type, Width, Height, WidthBytes int32
+		Planes, BitsPixel               uint16
+		Bits                            uintptr
+	}
+	var details bitmapInfo
+	if ok, _, _ := procUIGetObjectW.Call(uintptr(ocrPreview), unsafe.Sizeof(details), uintptr(unsafe.Pointer(&details))); ok == 0 || details.Width <= 0 || details.Height <= 0 {
+		return
+	}
+	source, _, _ := procCreateCompatibleDC.Call(uintptr(hdc))
+	if source == 0 {
+		return
+	}
+	defer procDeleteDC.Call(source)
+	old, _, _ := procSelectObject.Call(source, uintptr(ocrPreview))
+	defer procSelectObject.Call(source, old)
+	width, height := int(rect.Right), int(rect.Right)*int(details.Height)/int(details.Width)
+	if height > int(rect.Bottom) {
+		height = int(rect.Bottom)
+		width = height * int(details.Width) / int(details.Height)
+	}
+	procSetStretchBltMode.Call(uintptr(hdc), 4)
+	gdi32.NewProc("SetBrushOrgEx").Call(uintptr(hdc), 0, 0, 0)
+	procStretchBlt.Call(uintptr(hdc), uintptr((int(rect.Right)-width)/2), uintptr((int(rect.Bottom)-height)/2), uintptr(width), uintptr(height), source, 0, 0, uintptr(details.Width), uintptr(details.Height), SRCCOPY)
+}

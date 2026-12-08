@@ -60,7 +60,7 @@ func renderFileConversion() {
 	editA = panelEdit("100", 660, 294, 138, 34, false, false, ID_EDIT_A)
 	panelSmall("% · 1~800", 808, 301, 155, 22, true)
 	panelSmall("PDF: Word · PPT · Excel · 이미지\nPNG / JPG: PNG · JPG · GIF 이미지\nGIF는 첫 번째 프레임을 변환합니다.", 660, 345, 316, 72, true)
-	panelSmall("문서 변환에는 해당 Microsoft Office 앱이 필요합니다.", 660, 431, 316, 48, true)
+	panelSmall("문서 변환에는 Office 앱이 필요합니다.", 660, 431, 316, 48, true)
 	editD = panelSmall("출력: 원본과 같은 폴더\n같은 이름이 있으면 새 이름으로 저장", 660, 492, 316, 62, true)
 	runButton = panelButton("변환 실행", 660, 574, 316, 42, ID_BTN_RUN, BTN_PRIMARY)
 	conversionControls = append(conversionControls, comboMain, editA)
